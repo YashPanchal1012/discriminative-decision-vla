@@ -1,0 +1,25 @@
+﻿# Python
+__pycache__/
+*.py[cod]
+*.class
+*.egg-info/
+build/
+dist/
+
+# Environments
+.venv/
+env/
+venv/
+
+# Large files & checkpoints
+*.h5
+*.hdf5
+*.pt
+*.pth
+*.ckpt
+*.mp4
+*.log
+
+# IDE
+.vscode/
+.idea/
