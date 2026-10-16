@@ -1,4 +1,4 @@
-﻿# Discriminative Decision VLA (CSCI 5551)
+﻿# Discriminative Decision VLA
 
 Improving Vision-Language-Action Models for 6-DOF Robotic Arms.
 
