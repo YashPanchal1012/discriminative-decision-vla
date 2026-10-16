@@ -1,0 +1,105 @@
+<mujoco model="so101">
+  <compiler angle="radian"/>
+
+  <asset>
+    <!-- Materials -->
+    <material name="so101_yellow" rgba="1.0 0.82 0.12 1.0" specular="0.5" shininess="0.5"/>
+    <material name="so101_black" rgba="0.1 0.1 0.1 1.0" specular="0.5" shininess="0.5"/>
+
+    <!-- Meshes -->
+    <mesh name="base_motor_holder_so101_v1" file="meshes/base_motor_holder_so101_v1.stl"/>
+    <mesh name="base_so101_v2" file="meshes/base_so101_v2.stl"/>
+    <mesh name="sts3215_03a_v1" file="meshes/sts3215_03a_v1.stl"/>
+    <mesh name="sts3215_03a_no_horn_v1" file="meshes/sts3215_03a_no_horn_v1.stl"/>
+    <mesh name="waveshare_mounting_plate_so101_v2" file="meshes/waveshare_mounting_plate_so101_v2.stl"/>
+    <mesh name="motor_holder_so101_base_v1" file="meshes/motor_holder_so101_base_v1.stl"/>
+    <mesh name="rotation_pitch_so101_v1" file="meshes/rotation_pitch_so101_v1.stl"/>
+    <mesh name="upper_arm_so101_v1" file="meshes/upper_arm_so101_v1.stl"/>
+    <mesh name="under_arm_so101_v1" file="meshes/under_arm_so101_v1.stl"/>
+    <mesh name="motor_holder_so101_wrist_v1" file="meshes/motor_holder_so101_wrist_v1.stl"/>
+    <mesh name="wrist_roll_pitch_so101_v2" file="meshes/wrist_roll_pitch_so101_v2.stl"/>
+  </asset>
+
+  <worldbody>
+    <body name="base" pos="0 0 0">
+      <!-- Fixed external overview camera -->
+      <camera mode="fixed" name="robotview" pos="0.5 0 0.4" quat="0.653 0.271 0.271 0.653"/>
+      <inertial diaginertia="0 0 0" mass="0" pos="0 0 0"/>
+
+      <!-- Mount alignment link -->
+      <body name="base_link" pos="0 0 0">
+        <site name="right_center" pos="0 0 0" size="0.01" rgba="1 0.3 0.3 1" group="2"/>
+        <inertial pos="0.0137179 -5.19711e-05 0.0334843" mass="0.147" fullinertia="0.000114686 0.000136117 0.000130364 -4.59787e-07 4.97151e-06 9.75275e-08"/>
+
+        <!-- Base Geoms -->
+        <geom type="mesh" contype="0" conaffinity="0" group="1" pos="-0.00636471 -9.94414e-05 -0.0024" quat="0.5 0.5 0.5 0.5" mesh="base_motor_holder_so101_v1" material="so101_yellow"/>
+        <geom type="mesh" contype="0" conaffinity="0" group="1" pos="-0.00636471 -8.97657e-09 -0.0024" quat="0.5 0.5 0.5 0.5" mesh="base_so101_v2" material="so101_yellow"/>
+        <geom type="mesh" contype="0" conaffinity="0" group="1" pos="0.0263353 -8.97657e-09 0.0437" quat="1 -2.85511e-16 -9.64433e-17 6.12908e-16" mesh="sts3215_03a_v1" material="so101_black"/>
+        <geom type="mesh" contype="0" conaffinity="0" group="1" pos="-0.0309827 -0.000199441 0.0474" quat="0.5 0.5 0.5 0.5" mesh="waveshare_mounting_plate_so101_v2" material="so101_yellow"/>
+
+        <!-- Link shoulder -->
+        <body name="shoulder" pos="0.0388353 -8.97657e-09 0.0624" quat="3.56167e-16 1.22818e-15 -1 -4.14635e-16">
+          <joint axis="0 0 1" name="shoulder_pan" type="hinge" limited="true" range="-1.91986 1.91986" damping="0.6" frictionloss="0.052" armature="0.028"/>
+          <inertial pos="-0.0307604 -1.66727e-05 -0.0252713" mass="0.100006" fullinertia="8.3759e-05 8.10403e-05 2.39783e-05 7.55525e-08 -1.16342e-06 1.54663e-07"/>
+          <geom type="mesh" contype="0" conaffinity="0" group="1" pos="-0.0303992 0.000422241 -0.0417" quat="0.5 0.5 0.5 -0.5" mesh="sts3215_03a_v1" material="so101_black"/>
+          <geom type="mesh" group="0" pos="-0.0303992 0.000422241 -0.0417" quat="0.5 0.5 0.5 -0.5" mesh="sts3215_03a_v1"/>
+          <geom type="mesh" contype="0" conaffinity="0" group="1" pos="-0.0675992 -0.000177759 0.0158499" quat="0.5 0.5 -0.5 0.5" mesh="motor_holder_so101_base_v1" material="so101_yellow"/>
+          <geom type="mesh" group="0" pos="-0.0675992 -0.000177759 0.0158499" quat="0.5 0.5 -0.5 0.5" mesh="motor_holder_so101_base_v1"/>
+          <geom type="mesh" contype="0" conaffinity="0" group="1" pos="0.0122008 2.22413e-05 0.0464" quat="0.707107 -0.707107 0 0" mesh="rotation_pitch_so101_v1" material="so101_yellow"/>
+          <geom type="mesh" group="0" pos="0.0122008 2.22413e-05 0.0464" quat="0.707107 -0.707107 0 0" mesh="rotation_pitch_so101_v1"/>
+
+          <!-- Link upper_arm -->
+          <body name="upper_arm" pos="-0.0303992 -0.0182778 -0.0542" quat="0.5 -0.5 -0.5 -0.5">
+            <joint axis="0 0 1" name="shoulder_lift" type="hinge" limited="true" range="-1.74533 1.74533" damping="0.6" frictionloss="0.052" armature="0.028"/>
+            <inertial pos="-0.0898471 -0.00838224 0.0184089" mass="0.103" fullinertia="4.08002e-05 0.000147318 0.000142487 -1.97819e-05 -4.03016e-08 8.97326e-09"/>
+            <geom type="mesh" contype="0" conaffinity="0" group="1" pos="-0.11257 -0.0155 0.0187" quat="4.56308e-16 -0.707107 0.707107 -1.37383e-16" mesh="sts3215_03a_v1" material="so101_black"/>
+            <geom type="mesh" group="0" pos="-0.11257 -0.0155 0.0187" quat="4.56308e-16 -0.707107 0.707107 -1.37383e-16" mesh="sts3215_03a_v1"/>
+            <geom type="mesh" contype="0" conaffinity="0" group="1" pos="-0.065085 0.012 0.0182" quat="0 1 0 0" mesh="upper_arm_so101_v1" material="so101_yellow"/>
+            <geom type="mesh" group="0" pos="-0.065085 0.012 0.0182" quat="0 1 0 0" mesh="upper_arm_so101_v1"/>
+
+            <!-- Link lower_arm -->
+            <body name="lower_arm" pos="-0.11257 -0.028 1.73763e-16" quat="0.707107 -5.98613e-17 -2.58051e-17 0.707107">
+              <joint axis="0 0 1" name="elbow_flex" type="hinge" limited="true" range="-1.69 1.69" damping="0.6" frictionloss="0.052" armature="0.028"/>
+              <inertial pos="-0.0980701 0.00324376 0.0182831" mass="0.104" fullinertia="2.87438e-05 0.000159844 0.00014529 7.41152e-06 1.26409e-06 -4.90188e-08"/>
+              <geom type="mesh" contype="0" conaffinity="0" group="1" pos="-0.0648499 -0.032 0.0182" quat="0 1 0 0" mesh="under_arm_so101_v1" material="so101_yellow"/>
+              <geom type="mesh" group="0" pos="-0.0648499 -0.032 0.0182" quat="0 1 0 0" mesh="under_arm_so101_v1"/>
+              <geom type="mesh" contype="0" conaffinity="0" group="1" pos="-0.0648499 -0.032 0.018" quat="3.92687e-16 -1 -1.9186e-15 -6.38378e-16" mesh="motor_holder_so101_wrist_v1" material="so101_yellow"/>
+              <geom type="mesh" group="0" pos="-0.0648499 -0.032 0.018" quat="3.92687e-16 -1 -1.9186e-15 -6.38378e-16" mesh="motor_holder_so101_wrist_v1"/>
+              <geom type="mesh" contype="0" conaffinity="0" group="1" pos="-0.1224 0.0052 0.0187" quat="7.21645e-16 1.56949e-15 1 -3.33067e-16" mesh="sts3215_03a_v1" material="so101_black"/>
+              <geom type="mesh" group="0" pos="-0.1224 0.0052 0.0187" quat="7.21645e-16 1.56949e-15 1 -3.33067e-16" mesh="sts3215_03a_v1"/>
+
+              <!-- Link wrist -->
+              <body name="wrist" pos="-0.1349 0.0052 3.62355e-17" quat="0.707107 9.58722e-16 -7.51313e-16 -0.707107">
+                <joint axis="0 0 1" name="wrist_flex" type="hinge" limited="true" range="-1.65806 1.65806" damping="0.6" frictionloss="0.052" armature="0.028"/>
+                <inertial pos="-0.000103312 -0.0386143 0.0281156" mass="0.079" fullinertia="3.68263e-05 2.5391e-05 2.1e-05 1.7893e-08 -5.28128e-08 3.6412e-06"/>
+                <geom type="mesh" contype="0" conaffinity="0" group="1" pos="8.32667e-17 -0.0424 0.0306" quat="0.5 0.5 0.5 -0.5" mesh="sts3215_03a_no_horn_v1" material="so101_black"/>
+                <geom type="mesh" group="0" pos="8.32667e-17 -0.0424 0.0306" quat="0.5 0.5 0.5 -0.5" mesh="sts3215_03a_no_horn_v1"/>
+                <geom type="mesh" contype="0" conaffinity="0" group="1" pos="0 -0.028 0.0181" quat="0.5 -0.5 -0.5 -0.5" mesh="wrist_roll_pitch_so101_v2" material="so101_yellow"/>
+                <geom type="mesh" group="0" pos="0 -0.028 0.0181" quat="0.5 -0.5 -0.5 -0.5" mesh="wrist_roll_pitch_so101_v2"/>
+
+                <!-- Link wrist_roll (Terminal Arm Link) -->
+                <body name="wrist_roll_link" pos="5.55112e-17 -0.0611 0.0181" quat="0.0172091 -0.0172091 0.706897 0.706897">
+                  <joint axis="0 0 1" name="wrist_roll" type="hinge" limited="true" range="-2.74385 2.84121" damping="0.6" frictionloss="0.052" armature="0.028"/>
+                  <inertial pos="0 0 0" mass="0.01" diaginertia="1e-5 1e-5 1e-5"/>
+
+                  <!-- right_hand: standard attachment body for robosuite grippers -->
+                  <body name="right_hand" pos="0 0 0" quat="1 0 0 0">
+                    <camera mode="fixed" name="eye_in_hand" pos="0.03 0 -0.05" quat="0.707 0 0.707 0" fovy="75"/>
+                  </body>
+                </body>
+              </body>
+            </body>
+          </body>
+        </body>
+      </body>
+    </body>
+  </worldbody>
+
+  <actuator>
+    <motor ctrllimited="true" ctrlrange="-3.35 3.35" joint="shoulder_pan" name="torq_j1"/>
+    <motor ctrllimited="true" ctrlrange="-3.35 3.35" joint="shoulder_lift" name="torq_j2"/>
+    <motor ctrllimited="true" ctrlrange="-3.35 3.35" joint="elbow_flex" name="torq_j3"/>
+    <motor ctrllimited="true" ctrlrange="-3.35 3.35" joint="wrist_flex" name="torq_j4"/>
+    <motor ctrllimited="true" ctrlrange="-3.35 3.35" joint="wrist_roll" name="torq_j5"/>
+  </actuator>
+</mujoco>
