@@ -1,0 +1,65 @@
+<mujoco model="so101_gripper">
+  <compiler angle="radian"/>
+
+  <asset>
+    <material name="gripper_yellow" rgba="1.0 0.82 0.12 1.0" specular="0.5" shininess="0.5"/>
+    <material name="gripper_black" rgba="0.1 0.1 0.1 1.0" specular="0.5" shininess="0.5"/>
+
+    <mesh name="sts3215_03a_v1" file="meshes/so101_gripper/sts3215_03a_v1.stl"/>
+    <mesh name="wrist_roll_follower_so101_v1" file="meshes/so101_gripper/wrist_roll_follower_so101_v1.stl"/>
+    <mesh name="wrist_camera_mount_so101_v1" file="meshes/so101_gripper/wrist_camera_mount_so101_v1.stl" scale="0.001 0.001 0.001"/>
+    <mesh name="wrist_camera_so101_v1" file="meshes/so101_gripper/wrist_camera_so101_v1.stl"/>
+    <mesh name="moving_jaw_so101_v1" file="meshes/so101_gripper/moving_jaw_so101_v1.stl"/>
+  </asset>
+
+  <worldbody>
+    <body name="right_gripper" pos="0 0 0" quat="1 0 0 0">
+      <site name="ft_frame" pos="0 0 0" size="0.01 0.01 0.01" rgba="1 0 0 1" type="sphere" group="1"/>
+      <inertial pos="0.000213627 0.000245138 -0.025187" mass="0.087" fullinertia="2.75087e-05 4.33657e-05 3.45059e-05 -3.35241e-07 -5.7352e-06 -5.17847e-08"/>
+
+      <!-- Fixed Jaw & Servo -->
+      <geom type="mesh" pos="0.0077 0.0001 -0.0234" quat="0.707107 -0.707107 1.66015e-15 6.45094e-15" mesh="sts3215_03a_v1" material="gripper_black" contype="0" conaffinity="0" group="1"/>
+      <geom type="mesh" pos="0.0077 0.0001 -0.0234" quat="0.707107 -0.707107 1.66015e-15 6.45094e-15" mesh="sts3215_03a_v1" group="0"/>
+      <geom type="mesh" pos="8.32667e-17 -0.000218214 0.000949706" quat="0 1 0 0" mesh="wrist_roll_follower_so101_v1" material="gripper_yellow" contype="0" conaffinity="0" group="1"/>
+      <geom type="mesh" pos="8.32667e-17 -0.000218214 0.000949706" quat="0 1 0 0" mesh="wrist_roll_follower_so101_v1" group="0" friction="2 0.05 0.0001" solref="0.01 0.5"/>
+
+      <!-- End-Effector / Grip Site -->
+      <body name="eef" pos="-0.0079 -0.000218121 -0.0981274" quat="1 0 0 0">
+        <site name="grip_site" pos="0 0 0" size="0.01 0.01 0.01" rgba="1 0 0 0.5" type="sphere" group="1"/>
+        <site name="ee_x" pos="0.05 0 0" size="0.002 0.05" quat="0.707105 0 0.707108 0" rgba="1 0 0 0" type="cylinder" group="1"/>
+        <site name="ee_y" pos="0 0.05 0" size="0.002 0.05" quat="0.707105 0.707108 0 0" rgba="0 1 0 0" type="cylinder" group="1"/>
+        <site name="ee_z" pos="0 0 0.05" size="0.002 0.05" quat="1 0 0 0" rgba="0 0 1 0" type="cylinder" group="1"/>
+        <site name="grip_site_cylinder" pos="0 0 0" size="0.005 0.05" rgba="0 1 0 0.3" type="cylinder" group="1"/>
+      </body>
+
+      <!-- Wrist Camera Mount + Wrist Camera -->
+      <body name="wrist_camera_mount" pos="-0.0150 0.0240 -0.0315" quat="0.499798 -0.5002 0.499802 -0.5002">
+        <inertial pos="0 0 0" mass="0.02" diaginertia="1e-5 1e-5 1e-5"/>
+        <geom type="mesh" mesh="wrist_camera_mount_so101_v1" material="gripper_yellow" contype="0" conaffinity="0" group="1"/>
+        <geom type="mesh" mesh="wrist_camera_mount_so101_v1" group="0"/>
+        <body name="wrist_camera" pos="-0.04941 -0.03813 0.0175" quat="0.379787 -0.596458 -0.379788 -0.596456">
+          <inertial pos="0 0 0" mass="0.015" diaginertia="1e-5 1e-5 1e-5"/>
+          <geom type="mesh" mesh="wrist_camera_so101_v1" material="gripper_black" contype="0" conaffinity="0" group="1"/>
+          <geom type="mesh" mesh="wrist_camera_so101_v1" group="0"/>
+        </body>
+      </body>
+
+      <!-- Moving Jaw -->
+      <body name="moving_jaw" pos="0.0202 0.0188 -0.0234" quat="0.707107 0.707107 -1.85362e-08 1.85362e-08">
+        <joint axis="0 0 1" name="gripper" type="hinge" limited="true" range="-0.17453 1.74533" damping="0.6" frictionloss="0.052" armature="0.028"/>
+        <inertial pos="-0.00157495 -0.0300244 0.0192755" mass="0.012" fullinertia="6.61427e-06 1.89032e-06 5.28738e-06 -3.19807e-07 -5.90717e-09 -1.09945e-07"/>
+        <geom type="mesh" pos="0 0 0.0189" quat="1 0 0 0" mesh="moving_jaw_so101_v1" material="gripper_yellow" contype="0" conaffinity="0" group="1"/>
+        <geom type="mesh" pos="0 0 0.0189" quat="1 0 0 0" mesh="moving_jaw_so101_v1" group="0" friction="2 0.05 0.0001" solref="0.01 0.5"/>
+      </body>
+    </body>
+  </worldbody>
+
+  <actuator>
+    <position ctrllimited="true" ctrlrange="-0.17453 1.74533" joint="gripper" kp="500" name="gripper_actuator" forcelimited="true" forcerange="-3.35 3.35"/>
+  </actuator>
+
+  <sensor>
+    <force name="force_ee" site="ft_frame"/>
+    <torque name="torque_ee" site="ft_frame"/>
+  </sensor>
+</mujoco>
