@@ -25,5 +25,5 @@ pip install -e ./robosuite
 ### 4. Run verification test
 ```bash
 cd src
-python test.py
+python test_so101.py
 ```
