@@ -1,25 +1,70 @@
-﻿# Python
+# ==========================================
+# Bytecode & Python Cache
+# ==========================================
 __pycache__/
 *.py[cod]
-*.class
-*.egg-info/
-build/
-dist/
+*$py.class
+*.so
+.pytest_cache/
 
-# Environments
+# ==========================================
+# Virtual Environments & Build Artifacts
+# ==========================================
 .venv/
 env/
 venv/
+ENV/
+build/
+dist/
+*.egg-info/
+.eggs/
 
-# Large files & checkpoints
+# ==========================================
+# Model Weights, Checkpoints & Large Files
+# ==========================================
 *.h5
 *.hdf5
 *.pt
 *.pth
+*.bin
+*.safetensors
 *.ckpt
-*.mp4
-*.log
+*.onnx
+models/
+checkpoints/
+weights/
+hf_cache/
 
-# IDE
+# ==========================================
+# Interactive Teleop Captures & Logs
+# ==========================================
+/data/
+**/interactive_plans/
+scratch/
+temp/
+tmp/
+*.log
+*.mp4
+*.avi
+
+# ==========================================
+# Benchmark Run Output Dumps (keep test scenes & metadata, ignore run dumps)
+# ==========================================
+src/data/test_scenes/benchmark_report_*.json
+src/data/test_scenes/improved_cot_benchmark_results.json
+
+# ==========================================
+# IDE & System Files
+# ==========================================
 .vscode/
 .idea/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+
+# ==========================================
+# Course Reports & Large Documents
+# ==========================================
+CSCI_5551_Initial_Report.pdf

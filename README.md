@@ -1,29 +1,187 @@
-﻿# Discriminative Decision VLA
+# Discriminative Decision Layer for Efficient Vision-Language-Action Control of 6-DOF Robot Arms
 
-Improving Vision-Language-Action Models for 6-DOF Robotic Arms.
+**CSCI 5551: Advanced Computer Simulation — University of Minnesota (Fall 2026)**  
+**Authors:** Yashwardhan Panchal & Shubham Panchal  
 
-## Environment Setup
+---
 
-### 1. Clone the repository
+## 📌 Project Overview
+
+Vision-Language-Action (VLA) models such as OpenVLA and Octo typically use autoregressive transformers to predict low-level continuous actions token-by-token. While flexible, this approach incurs substantial computational latency (5–10 Hz inference bottleneck), rendering real-time closed-loop robotic manipulation fragile and compute-heavy.
+
+This project investigates a **hierarchical architecture** that decouples semantic reasoning from high-frequency physical execution:
+1. **High-Level Semantic Planner**: Utilizes **Qwen3-VL-8B-Instruct** (SigLIP-2 vision encoder, NF4 4-bit quantization) running at 1–2 Hz. It perceives dual synchronized camera views (orthogonal side profile and overhead birdview) alongside robot proprioception to deduce task progression and emit high-level action primitives (e.g., `APPROACH_PRE_GRASP`, `DESCEND_TO_OBJECT`, `GRASP_OBJECT`, `LIFT_OBJECT`).
+2. **Low-Level Discriminative Decision Policy (Laya)**: A fast discriminative model that maps high-level sub-goal primitives and real-time state observations directly to robot motor commands in a single forward pass, operating at 20–50 Hz.
+3. **Simulation Platform**: A **Robosuite** environment (`Lift` task) featuring an **SO-101 (SO-ARM100)** 6-DOF robotic manipulator simulated via **MuJoCo**.
+
+---
+
+## 🗂️ Repository Structure
+
+```
+discriminative-decision-vla/
+├── .gitignore                          # Clean repository filter rules
+├── README.md                           # Project documentation & setup guide
+├── robosuite/                          # Editable source of Robosuite with SO-101 support
+└── src/
+    ├── download_model.py               # Pre-downloads Qwen3-VL-8B weights to HF cache
+    ├── test_so101.py                   # Standalone 5-DOF joint teleoperation script
+    ├── test_so101_interactive_planner.py # Real-time Robosuite session + VLM planning
+    ├── data/
+    │   └── test_scenes/                # Standardized 6-scene benchmark dataset
+    │       ├── scenes_metadata.json    # Ground-truth labels & robot telemetry
+    │       ├── scene_*_dual.png        # Stitched Side + Birdview snapshots
+    │       ├── scene_*.png             # Orthogonal Side profile snapshots
+    │       └── scene_*_top.png         # Overhead Birdview snapshots
+    └── planning/
+        ├── capture_test_scenes.py      # Captures calibrated test scenes from simulation
+        ├── evaluate_vlm_planner.py     # Quantitative benchmark evaluation harness
+        └── prompts.py                  # Structured prompts & JSON schemas (CoT)
+```
+
+---
+
+## ⚙️ Hardware & System Requirements
+
+- **Operating System:** Windows 10/11 or Linux (Ubuntu 20.04/22.04)
+- **GPU:** NVIDIA GPU with $\ge$ 8 GB VRAM (Tested on **NVIDIA GeForce RTX 3070 Laptop GPU 8GB**; consumes **~5.95 GB VRAM** in 4-bit NF4 mode)
+- **RAM:** $\ge$ 16 GB system memory
+- **Python:** 3.10 (recommended via Miniconda / Anaconda)
+
+---
+
+## 🚀 Installation & Environment Setup
+
+### 1. Clone the Repository
 ```bash
 git clone https://github.com/YashPanchal1012/discriminative-decision-vla.git
 cd discriminative-decision-vla
 ```
 
-### 2. Create and activate Conda environment
+### 2. Create and Activate Conda Environment
 ```bash
 conda create -n vla python=3.10 -y
 conda activate vla
 ```
 
-### 3. Install compatible MuJoCo & Robosuite (editable source)
+### 3. Install PyTorch with CUDA Support
+```bash
+# For CUDA 12.4:
+pip install torch torchvision --index-url https://download.pytorch.org/whl/cu124
+```
+
+### 4. Install MuJoCo and Editable Robosuite
 ```bash
 pip install "mujoco>=3.3.0,<3.10"
 pip install -e ./robosuite
 ```
 
-### 4. Run verification test
+### 5. Install VLM & Vision Dependencies
+```bash
+pip install transformers>=4.48.0 accelerate bitsandbytes qwen-vl-utils pynput pillow scipy
+```
+
+---
+
+## 📥 Model Weights Download
+
+To run the local High-Level Semantic Planner on your GPU, pre-download the **Qwen/Qwen3-VL-8B-Instruct** weights into your local Hugging Face cache:
+
+```bash
+python src/download_model.py
+```
+*Note: The weights require ~8.2 GB of disk storage in your Hugging Face cache.*
+
+---
+
+## 🕹️ Module 1: Standalone Joint Teleoperation
+
+Verify the SO-101 robot arm physics and joint control in an interactive MuJoCo 3D viewer:
+
 ```bash
 cd src
 python test_so101.py
 ```
+
+### Conflict-Free Numpad Teleoperation Controls
+> [!TIP]
+> **Use the Numpad controls!** MuJoCo's built-in GLFW viewer hardcodes single-letter keyboard shortcuts (`W` toggles wireframe, `A` toggles visual vectors, `Spacebar` pauses physics). Using the **Numpad** keys completely avoids key collisions, allowing you to teleoperate smoothly even while clicking and interacting directly inside the 3D window.
+
+| Joint / Actuator | Numpad Key | Standard Fallback (Terminal focused) | Description |
+| :--- | :---: | :---: | :--- |
+| **Joint 1 (Shoulder Pan)** | `Numpad 4` / `Numpad 6` | `Left` / `Right` Arrow | Swings base left / right |
+| **Joint 2 (Shoulder Lift)** | `Numpad 8` / `Numpad 2` | `Up` / `Down` Arrow | Lifts arm up / lowers down |
+| **Joint 3 (Elbow Flex)** | `Numpad 7` / `Numpad 1` | `A` / `D` | Bends elbow up / extends down |
+| **Joint 4 (Wrist Flex)** | `Numpad 9` / `Numpad 3` | `W` / `S` | Wrist pitch up / pitch down |
+| **Joint 5 (Wrist Roll)** | `Numpad -` / `Numpad +` | `E` / `R` (or `/` and `*`) | Wrist roll counter-clockwise / clockwise |
+| **Gripper Toggle** | `Numpad 0` | `Spacebar` or `G` | Toggle jaws between Open and Closed |
+| **Reset Environment** | `Numpad .` | `Q` | Reset robot arm and cube to initial state |
+
+### 3D MuJoCo Mouse Navigation
+- **Left-Click + Drag:** Rotate 3D camera around the scene.
+- **Right-Click + Drag:** Pan and translate the camera.
+- **Scroll Wheel:** Zoom in and out.
+- **Ctrl + C in terminal:** Exit the simulation cleanly.
+
+---
+
+## 🧠 Module 2: Live Interactive Robosuite + VLM Planner Session
+
+Run a live, real-time Robosuite session with the 4-bit quantized Qwen3-VL-8B model embedded in memory:
+
+```bash
+cd src
+python test_so101_interactive_planner.py --backend local_qwen
+```
+
+*(Optional API backends: `--backend gemini --api_key YOUR_KEY` or `--backend none` for pure physics testing).*
+
+### Key Capabilities
+- **Continuous 20 FPS Physics:** The simulation runs uninterrupted in an infinite horizon session (`horizon=10_000_000`).
+- **Non-Blocking Asynchronous VLM Worker:** When querying the model, inference runs in a background thread (`ThreadPoolExecutor`). The 3D viewer maintains a responsive 20 FPS frame rate without freezing or stuttering.
+- **On-Demand Sub-Goal Planning:**
+  - Press **`Numpad 5`** (or **`P`**): Instantly captures synchronized sideview and birdview camera frames, writes `data/interactive_plans/plan_X_dual.png`, feeds both perspectives to Qwen3-VL, and prints physical scene analysis and sub-goal recommendations in real time.
+  - Press **`T`**: Prompts the terminal for a custom instruction or query (e.g., *"Is the cube securely in the jaws?"* or *"What joint needs adjustment?"*).
+
+---
+
+## 📊 Module 3: Benchmark Suite & Multi-Camera Evaluation
+
+We established a standardized benchmark dataset capturing 6 distinct manipulation stages of the SO-101 pick-and-lift task:
+1. `scene_0_initial` $\rightarrow$ Target Intent: `APPROACH_PRE_GRASP`
+2. `scene_1_approach` $\rightarrow$ Target Intent: `DESCEND_TO_OBJECT`
+3. `scene_2_descend` $\rightarrow$ Target Intent: `GRASP_OBJECT`
+4. `scene_3_grasp` $\rightarrow$ Target Intent: `LIFT_OBJECT`
+5. `scene_4_lifted` $\rightarrow$ Target Intent: `HOLD_STABLE`
+6. `scene_5_failure_miss` $\rightarrow$ Target Intent: `RECOVERY_REOPEN`
+
+### Orthogonal Dual-Camera Perception
+- **Camera 1 (`sideview`):** Captures vertical elevation $Z$ relative to the table surface ($Z \approx 0.80\text{m}$) and lifting altitude.
+- **Camera 2 (`birdview`):** Captures planar $X-Y$ horizontal alignment, ensuring the open jaws properly straddle the red cube before descent.
+
+### Run Quantitative Evaluation
+Evaluate the VLM on all benchmark scenes:
+
+```bash
+cd src/planning
+python evaluate_vlm_planner.py --backend local_qwen --views dual
+```
+
+### Benchmark Results
+- **Overall Sub-Goal Accuracy:** **83.3% (5 / 6 exact matches)**
+- **Reasoning Fidelity:** 100% compliant with structured Chain-of-Thought (CoT) JSON schema.
+- **Failure Recovery Detection:** Accurately recognizes empty grasp failures (`RECOVERY_REOPEN`) when the cube remains on the table.
+
+---
+
+## 🗓️ Project Roadmap & Milestones
+
+- [x] **Milestone 1:** Robosuite integration of the SO-101 6-DOF arm; conflict-free Numpad teleoperation.
+- [x] **Milestone 2:** High-level semantic planning with local 4-bit `Qwen3-VL-8B-Instruct`; multi-camera perception pipeline; benchmark suite achieving 83.3% accuracy.
+- [ ] **Milestone 3:** Low-level discriminative decision model (Laya) integration; sub-goal to action primitive mapping; end-to-end autonomous closed-loop evaluation.
+
+---
+
+## 👥 Contributors
+- **Yashwardhan Panchal** (`panch121@umn.edu`)
+- **Shubham Panchal** (`panch123@umn.edu`)
