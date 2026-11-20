@@ -30,10 +30,10 @@ dist/
 *.safetensors
 *.ckpt
 *.onnx
-models/
-checkpoints/
-weights/
-hf_cache/
+/models/
+/checkpoints/
+/weights/
+/hf_cache/
 
 # ==========================================
 # Interactive Teleop Captures & Logs
@@ -63,6 +63,13 @@ src/data/test_scenes/improved_cot_benchmark_results.json
 *~
 .DS_Store
 Thumbs.db
+
+# ==========================================
+# Environment Variables & Secrets
+# ==========================================
+.env
+*.env
+!.env.example
 
 # ==========================================
 # Course Reports & Large Documents

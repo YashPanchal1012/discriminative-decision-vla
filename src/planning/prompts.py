@@ -63,3 +63,16 @@ def get_planning_user_prompt(
             prompt += f"- Gripper Joint Position: {gripper_qpos:.2f} ({state_str})\n"
     prompt += "Analyze both camera views and telemetry, perform step-by-step reasoning in JSON, and output the next sub-goal intent."
     return prompt
+
+def get_multi_object_user_prompt(instruction: str, target_name: str, eef_pos: list, gripper_qpos: float) -> str:
+    return f"""Target Task Instruction: "{instruction}"
+Specific Target Object: {target_name}
+Robot Proprioception:
+- End-Effector (EEF) Position: [X={eef_pos[0]:.3f}, Y={eef_pos[1]:.3f}, Z={eef_pos[2]:.3f}]
+- Gripper Joint Aperture: {gripper_qpos:.3f}
+
+Dual Camera Observation:
+- Camera 1 (Side View): Check elevation Z and table clearance.
+- Camera 2 (Top Birdview): Check horizontal alignment over the TARGET object ({target_name}). Ignore distractor objects.
+
+Output valid JSON with the arm's spatial relation specifically relative to {target_name}."""

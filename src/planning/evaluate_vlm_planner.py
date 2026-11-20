@@ -34,7 +34,15 @@ def extract_json_object(raw_text: str) -> dict:
     return json.loads(raw_text)
 
 
-def run_gemini_backend(img_side: Image.Image, img_top: Image.Image, instruction: str, api_key: str, eef_pos: list = None, gripper_qpos: float = None):
+def run_gemini_backend(
+    img_side: Image.Image,
+    img_top: Image.Image,
+    instruction: str,
+    api_key: str,
+    eef_pos: list = None,
+    gripper_qpos: float = None,
+    model: str = "gemini-3.5-flash-lite",
+):
     """Query Google Gemini API for dual-view high-level semantic planning."""
     from google import genai
     from google.genai import types
@@ -43,7 +51,7 @@ def run_gemini_backend(img_side: Image.Image, img_top: Image.Image, instruction:
     prompt = f"{PLANNING_SYSTEM_PROMPT}\n\n{get_planning_user_prompt(instruction, eef_pos, gripper_qpos)}"
 
     response = client.models.generate_content(
-        model="gemini-2.0-flash",
+        model=model,
         contents=[img_side, img_top, prompt],
         config=types.GenerateContentConfig(
             response_mime_type="application/json",
@@ -156,11 +164,11 @@ def evaluate_benchmark(backend: str = "local_qwen", api_key: str = None, model_i
         import torch
         from transformers import AutoProcessor, BitsAndBytesConfig
         try:
-            from transformers import Qwen3VLForConditionalGeneration as ModelClass
+            from transformers import Qwen2_5_VLForConditionalGeneration as ModelClass
         except ImportError:
-            from transformers import AutoModelForVision2Seq as ModelClass
+            from transformers import AutoModelForImageTextToText as ModelClass
 
-        model_name = model_id or "Qwen/Qwen3-VL-8B-Instruct"
+        model_name = model_id or "Qwen/Qwen2.5-VL-3B-Instruct"
         print(f"Loading 4-bit local model: {model_name}...")
         bnb_config = BitsAndBytesConfig(
             load_in_4bit=True,
