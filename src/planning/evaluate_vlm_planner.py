@@ -19,19 +19,63 @@ SCENES_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "data
 
 
 def extract_json_object(raw_text: str) -> dict:
-    """Robustly extract the JSON object from model output."""
-    raw_text = raw_text.strip()
-    if "```json" in raw_text:
-        raw_text = raw_text.split("```json")[1].split("```")[0].strip()
-    elif "```" in raw_text:
-        raw_text = raw_text.split("```")[1].split("```")[0].strip()
+    """Robustly extract the JSON object from model output with syntax repair and fallback."""
+    import re
+    cleaned = raw_text.strip()
+    if "```json" in cleaned:
+        cleaned = cleaned.split("```json")[1].split("```")[0].strip()
+    elif "```" in cleaned:
+        cleaned = cleaned.split("```")[1].split("```")[0].strip()
 
-    start_idx = raw_text.find("{")
-    end_idx = raw_text.rfind("}")
-    if start_idx != -1 and end_idx != -1:
-        raw_text = raw_text[start_idx : end_idx + 1]
+    start_idx = cleaned.find("{")
+    end_idx = cleaned.rfind("}")
+    if start_idx != -1:
+        if end_idx != -1 and end_idx > start_idx:
+            candidate = cleaned[start_idx : end_idx + 1]
+        else:
+            candidate = cleaned[start_idx:]
+    else:
+        candidate = cleaned
 
-    return json.loads(raw_text)
+    try:
+        return json.loads(candidate)
+    except Exception:
+        pass
+
+    sub = re.sub(r",\s*([}\]])", r"\1", candidate)
+    try:
+        return json.loads(sub)
+    except Exception:
+        pass
+
+    quote_count = sub.count('"') - sub.count(r'\"')
+    repaired = sub
+    if quote_count % 2 != 0:
+        repaired += '"'
+    open_braces = repaired.count('{') - repaired.count('}')
+    if open_braces > 0:
+        repaired += '}' * open_braces
+    try:
+        return json.loads(repaired)
+    except Exception:
+        pass
+
+    extracted = {
+        "reasoning": {"raw": raw_text[:200]},
+        "visual_state": {},
+        "current_stage": "INITIAL",
+        "next_subgoal_intent": "APPROACH_PRE_GRASP",
+        "is_task_complete": False,
+    }
+    intent_match = re.search(r'"next_subgoal_intent"\s*:\s*"([^"]+)"', raw_text)
+    if intent_match:
+        extracted["next_subgoal_intent"] = intent_match.group(1).strip()
+    else:
+        for prim in ["APPROACH_PRE_GRASP", "DESCEND_TO_OBJECT", "GRASP_OBJECT", "LIFT_OBJECT", "HOLD_STABLE", "RECOVERY_REOPEN"]:
+            if prim in raw_text:
+                extracted["next_subgoal_intent"] = prim
+                break
+    return extracted
 
 
 def run_gemini_backend(

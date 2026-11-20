@@ -105,16 +105,129 @@ You MUST structure your response strictly as valid JSON with "reasoning" FIRST:
 
 
 def extract_json(raw_text: str) -> dict:
-    raw_text = raw_text.strip()
-    if "```json" in raw_text:
-        raw_text = raw_text.split("```json")[1].split("```")[0].strip()
-    elif "```" in raw_text:
-        raw_text = raw_text.split("```")[1].split("```")[0].strip()
-    start_idx = raw_text.find("{")
-    end_idx = raw_text.rfind("}")
-    if start_idx != -1 and end_idx != -1:
-        raw_text = raw_text[start_idx : end_idx + 1]
-    return json.loads(raw_text)
+    """Robustly extracts JSON from model output with brace tracking, syntax repair, and fallback."""
+    import re
+    cleaned = raw_text.strip()
+    if "```json" in cleaned:
+        cleaned = cleaned.split("```json")[1].split("```")[0].strip()
+    elif "```" in cleaned:
+        cleaned = cleaned.split("```")[1].split("```")[0].strip()
+
+    start_idx = cleaned.find("{")
+    if start_idx == -1:
+        start_idx = 0
+
+    in_string = False
+    escape = False
+    brace_depth = 0
+    root_end_idx = -1
+
+    for i in range(start_idx, len(cleaned)):
+        char = cleaned[i]
+        if escape:
+            escape = False
+            continue
+        if char == '\\':
+            escape = True
+            continue
+        if char == '"':
+            in_string = not in_string
+            continue
+        if not in_string:
+            if char == '{':
+                brace_depth += 1
+            elif char == '}':
+                brace_depth -= 1
+                if brace_depth == 0:
+                    root_end_idx = i
+                    break
+
+    if root_end_idx != -1:
+        candidate = cleaned[start_idx : root_end_idx + 1]
+    else:
+        candidate = cleaned[start_idx:]
+
+    def ensure_keys(d: dict) -> dict:
+        if not isinstance(d, dict):
+            d = {}
+        if "next_subgoal_intent" not in d:
+            intent_match = re.search(r'"next_subgoal_intent"\s*:\s*"([^"]+)"', raw_text)
+            if intent_match:
+                d["next_subgoal_intent"] = intent_match.group(1).strip()
+            else:
+                for prim in ["APPROACH_PRE_GRASP", "DESCEND_TO_OBJECT", "GRASP_OBJECT", "LIFT_OBJECT", "HOLD_STABLE", "RECOVERY_REOPEN"]:
+                    if prim in raw_text:
+                        d["next_subgoal_intent"] = prim
+                        break
+                else:
+                    d["next_subgoal_intent"] = "APPROACH_PRE_GRASP"
+        if "current_stage" not in d:
+            stage_match = re.search(r'"current_stage"\s*:\s*"([^"]+)"', raw_text)
+            d["current_stage"] = stage_match.group(1).strip() if stage_match else "INITIAL"
+        if "is_task_complete" not in d:
+            complete_match = re.search(r'"is_task_complete"\s*:\s*(true|false)', raw_text, re.IGNORECASE)
+            d["is_task_complete"] = (complete_match.group(1).lower() == "true") if complete_match else False
+        if "visual_state" not in d:
+            d["visual_state"] = {}
+        if "reasoning" not in d:
+            d["reasoning"] = {"raw": raw_text[:200]}
+        return d
+
+    # 1. Direct parse attempt
+    try:
+        data = json.loads(candidate)
+        if isinstance(data, dict):
+            return ensure_keys(data)
+    except Exception:
+        pass
+
+    # 2. Clean trailing commas: , \s* } -> } and , \s* ] -> ]
+    sub = re.sub(r",\s*([}\]])", r"\1", candidate)
+    try:
+        data = json.loads(sub)
+        if isinstance(data, dict):
+            return ensure_keys(data)
+    except Exception:
+        pass
+
+    # 3. Handle truncated JSON by closing open quotes and braces
+    in_string = False
+    escape = False
+    open_braces = []
+    for char in sub:
+        if escape:
+            escape = False
+            continue
+        if char == '\\':
+            escape = True
+            continue
+        if char == '"':
+            in_string = not in_string
+            continue
+        if not in_string:
+            if char in '{[':
+                open_braces.append('}' if char == '{' else ']')
+            elif char in '}]':
+                if open_braces:
+                    open_braces.pop()
+
+    repaired = sub
+    if in_string:
+        repaired += '"'
+    repaired = re.sub(r"[,:\s]+$", "", repaired)
+    while open_braces:
+        repaired += open_braces.pop()
+
+    try:
+        data = json.loads(repaired)
+        if isinstance(data, dict):
+            return ensure_keys(data)
+    except Exception:
+        pass
+
+    # 4. Fallback: Regex extraction of critical fields
+    print(f"[Planner Warning] JSON parse failed on raw output; extracting fields via regex...")
+    return ensure_keys({})
 
 
 class SO101InteractiveKeyboard:
@@ -420,7 +533,7 @@ class VLMPlannerEngine:
             ).to(self.model.device)
 
             with torch.no_grad():
-                generated_ids = self.model.generate(**inputs, max_new_tokens=180, do_sample=False)
+                generated_ids = self.model.generate(**inputs, max_new_tokens=512, do_sample=False)
 
             trimmed = [out_ids[len(in_ids) :] for in_ids, out_ids in zip(inputs.input_ids, generated_ids)]
             output_text = self.processor.batch_decode(

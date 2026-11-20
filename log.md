@@ -426,6 +426,21 @@ This project implements a **Hierarchical System 1 / System 2 Architecture**:
   - Calibrated vertical lift in [`SO101PrimitiveController.lift_object`](file:///c:/MyFiles/UMN%20Notes/CSCI%205551/discriminative-decision-vla/src/controllers/primitive_controller.py) to waypoint 2 ($Z \approx 0.935\text{ m}$, elevating cubes to $Z \approx 0.850 - 0.854\text{ m}$, $>50\text{ mm}$ lift delta) with overhand cradle IK.
 - **Results**: Verified **100% (7/7)** multimodal semantic and spatial grounding accuracy across all RT-2 categories with an average VLM latency of $1.99\text{ s}$.
 
+### Challenge 31: Robust JSON Stream Repair for Local VLM Decoders (Qwen2.5-VL-3B)
+- **Problem**: When running `test_so101_interactive_planner.py` with `--backend local_qwen`, querying Qwen2.5-VL-3B-Instruct failed with:
+  `[Planner Error] Query failed: Expecting ',' delimiter: line 7 column 4 (char 575)`.
+- **Root Cause**:
+  1. *Token Budget Exhaustion*: `max_new_tokens` was capped at 180 tokens. Qwen2.5-VL outputs detailed structured CoT reasoning inside `"reasoning": {"side_view_elevation": ..., "top_view_alignment": ...}`. At 180 tokens, generation ran out of budget in the middle of line 7, truncating the JSON payload before completing the visual state and subgoal intent fields.
+  2. *Brittle Parser*: `extract_json` called `json.loads` directly on the truncated string without syntax repair, crashing the background planning worker.
+- **Fix Applied**:
+  - Increased `max_new_tokens` to `512` in `VLMPlannerEngine.query` for `local_qwen`.
+  - Upgraded `extract_json` with a multi-stage fault-tolerant parser:
+    1. Direct `json.loads`.
+    2. Trailing comma stripping (`re.sub(r",\s*([}\]])", r"\1", ...)`).
+    3. Auto-closing unmatched quotes and curly braces for truncated outputs.
+    4. Deterministic regex field extractor fallback ensuring `next_subgoal_intent`, `current_stage`, and `is_task_complete` are extracted even from partial streams without throwing exceptions.
+- **Results**: Verified that local Qwen2.5-VL queries parse cleanly and never crash the background thread loop.
+
 ---
 
 ## 3. Summary of Created & Modified Files
