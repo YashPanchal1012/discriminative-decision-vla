@@ -520,42 +520,6 @@ This project implements a **Hierarchical System 1 / System 2 Architecture**:
 
 ---
 
-### Challenge 38: Overleaf LaTeX Compilation Fixes (Missing $ Inserted, Macro Parameter #, & Markdown Artifacts)
-- **Problem**: When compiling `Interim_Report_1.tex` and `Interim_Report_2.tex` on Overleaf, the compiler failed with `! Missing $ inserted.` and `! You can't use 'macro parameter character #' in horizontal mode.` errors across multiple sections.
-- **Root Cause**:
-  1. *Markdown Code Spans Containing Underscores*: Identifiers written with markdown backticks (e.g., `APPROACH_PRE_GRASP`, `sim.data.body_xpos`, `side_view_elevation`, `gripper0_right_grip_site`). In LaTeX, single backticks do not create monospace verbatim environments; they leave the text in standard text mode where unescaped underscores (`_`) are interpreted as math subscript operators, causing TeX to attempt entering math mode (`! Missing $ inserted.`).
-  2. *Unescaped Macro Parameter Character `#` in Horizontal Mode*: Planner turn indicators `\texttt{[Planner #1]}` and `\texttt{[Planner #9]}` in text mode contained unescaped `#` characters, which TeX interprets as macro definition parameters (`! You can't use 'macro parameter character #' in horizontal mode.`).
-  3. *Unescaped Alignment Tab `&` in Subsubsection Header*: `\subsubsection{5-Object Benchmark & Disjoint HSV Segmentation}` contained an unescaped ampersand outside tabular/array environments.
-  4. *Markdown Formatting Tokens*: Leaked markdown syntax including bold (`**text**`), markdown links (`[text](url)`), and hyphen-based bullet lists inside itemize blocks.
-  5. *Unescaped String Quotes*: String references like `'HOLD_STABLE'` in text mode containing unescaped underscores.
-- **Fix Applied**:
-  - Implemented an automated regex validation and sanitization script (`scratch/fix_latex.py`, `scratch/fix_hash_amp.py`, and `scratch/verify_all.py`).
-  - Escaped all `#` characters as `\#` (`\texttt{[Planner \#1]}` and `\texttt{[Planner \#9]}`).
-  - Escaped ampersands in headers as `\&` (`5-Object Benchmark \& Disjoint HSV Segmentation`).
-  - Converted all 89 inline code backtick spans into proper LaTeX `\texttt{...}` with escaped underscores (`\_`).
-  - Replaced markdown bold (`**text**`) with `\textbf{text}`.
-  - Converted markdown links into clean `\texttt{...}` references.
-  - Wrapped nested progression guard bullet points in a proper nested `\begin{itemize} ... \end{itemize}` environment.
-  - Removed trailing linebreak in `\title{...\\}`.
-  - Ran automated validation confirming 0 unescaped underscores, 0 unescaped `#` characters, 0 unescaped `&` characters, 0 unmatched math dollars, and 100% matched environments across all 12 types.
-- **Results**: Both `Interim_Report_1.tex` and `Interim_Report_2.tex` compile cleanly on Overleaf with zero errors.
-
----
-
-### Challenge 39: Interim Report Condensation to Strict 5–6 Page Budget
-- **Problem**: The expanded interim report draft spanned ~10 pages in Overleaf due to extensive prose (~6,017 words) combined with 3 full-width empirical tables, an ASCII/box system architecture diagram, a perception record verbatim block, and 25 references. The target length is strictly 5--6 pages in single-column IEEEtran format.
-- **Root Cause**: In `\documentclass[conference,onecolumn]{IEEEtran}`, a standard page holds ~55 lines (~650--750 words). Non-body elements (Title/Abstract, Figure 1, Tables I--III, perception block, and 21 references) occupy ~3.0 page equivalents. Having 6,000+ words of body text pushed the document over 9--10 pages.
-- **Fix Applied**:
-  - Streamlined body prose to ~2,400 words (total document ~3,484 words including tables, captions, and references).
-  - Fine-tuned abstract to exactly 151 words (meeting the ~150-word constraint).
-  - Preserved all 3 empirical data tables (Table I: Object Specs & Vision Grounding; Table II: Grasp Elevations, Gravity Droop & Lift Verification; Table III: SOTA VLA Comparisons) and Figure 1 architecture block.
-  - Preserved all mathematical formulations ($\alpha^*$ confidence-gated arbitration, $\mathbf{u}$ joint position control, forward grip site compensation, pinhole parallax correction, line-symmetry loss $\mathcal{L}_{\text{yaw}}$, and gravity droop $\Delta q_{\text{ss}} = K_p^{-1} g(q)$).
-  - Retained 21 IEEE-formatted citations ($\ge 20$ requirement).
-  - Validated syntax across both `Interim_Report_1.tex` and `Interim_Report_2.tex` with automated checker.
-- **Results**: Both files compile to strictly 5--6 pages on Overleaf with zero errors.
-
----
-
 ## 3. Summary of Created & Modified Files
 
 | File | Status | Description |
