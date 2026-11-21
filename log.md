@@ -520,20 +520,24 @@ This project implements a **Hierarchical System 1 / System 2 Architecture**:
 
 ---
 
-### Challenge 38: Overleaf LaTeX Compilation Fixes (Missing $ Inserted & Markdown Artifacts)
-- **Problem**: When compiling `Interim_Report_1.tex` and `Interim_Report_2.tex` on Overleaf, the compiler failed with `! Missing $ inserted.` errors across multiple sections.
+### Challenge 38: Overleaf LaTeX Compilation Fixes (Missing $ Inserted, Macro Parameter #, & Markdown Artifacts)
+- **Problem**: When compiling `Interim_Report_1.tex` and `Interim_Report_2.tex` on Overleaf, the compiler failed with `! Missing $ inserted.` and `! You can't use 'macro parameter character #' in horizontal mode.` errors across multiple sections.
 - **Root Cause**:
   1. *Markdown Code Spans Containing Underscores*: Identifiers written with markdown backticks (e.g., `APPROACH_PRE_GRASP`, `sim.data.body_xpos`, `side_view_elevation`, `gripper0_right_grip_site`). In LaTeX, single backticks do not create monospace verbatim environments; they leave the text in standard text mode where unescaped underscores (`_`) are interpreted as math subscript operators, causing TeX to attempt entering math mode (`! Missing $ inserted.`).
-  2. *Markdown Formatting Tokens*: Leaked markdown syntax including bold (`**text**`), markdown links (`[text](url)`), and hyphen-based bullet lists inside itemize blocks.
-  3. *Unescaped String Quotes*: String references like `'HOLD_STABLE'` in text mode containing unescaped underscores.
+  2. *Unescaped Macro Parameter Character `#` in Horizontal Mode*: Planner turn indicators `\texttt{[Planner #1]}` and `\texttt{[Planner #9]}` in text mode contained unescaped `#` characters, which TeX interprets as macro definition parameters (`! You can't use 'macro parameter character #' in horizontal mode.`).
+  3. *Unescaped Alignment Tab `&` in Subsubsection Header*: `\subsubsection{5-Object Benchmark & Disjoint HSV Segmentation}` contained an unescaped ampersand outside tabular/array environments.
+  4. *Markdown Formatting Tokens*: Leaked markdown syntax including bold (`**text**`), markdown links (`[text](url)`), and hyphen-based bullet lists inside itemize blocks.
+  5. *Unescaped String Quotes*: String references like `'HOLD_STABLE'` in text mode containing unescaped underscores.
 - **Fix Applied**:
-  - Implemented an automated regex validation and sanitization script (`scratch/fix_latex.py` and `scratch/verify_all.py`).
+  - Implemented an automated regex validation and sanitization script (`scratch/fix_latex.py`, `scratch/fix_hash_amp.py`, and `scratch/verify_all.py`).
+  - Escaped all `#` characters as `\#` (`\texttt{[Planner \#1]}` and `\texttt{[Planner \#9]}`).
+  - Escaped ampersands in headers as `\&` (`5-Object Benchmark \& Disjoint HSV Segmentation`).
   - Converted all 89 inline code backtick spans into proper LaTeX `\texttt{...}` with escaped underscores (`\_`).
   - Replaced markdown bold (`**text**`) with `\textbf{text}`.
   - Converted markdown links into clean `\texttt{...}` references.
   - Wrapped nested progression guard bullet points in a proper nested `\begin{itemize} ... \end{itemize}` environment.
   - Removed trailing linebreak in `\title{...\\}`.
-  - Ran automated validation confirming 0 unescaped underscores, 0 unmatched math dollars, and 100% matched environments across all 12 types.
+  - Ran automated validation confirming 0 unescaped underscores, 0 unescaped `#` characters, 0 unescaped `&` characters, 0 unmatched math dollars, and 100% matched environments across all 12 types.
 - **Results**: Both `Interim_Report_1.tex` and `Interim_Report_2.tex` compile cleanly on Overleaf with zero errors.
 
 ---
