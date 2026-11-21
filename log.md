@@ -542,6 +542,20 @@ This project implements a **Hierarchical System 1 / System 2 Architecture**:
 
 ---
 
+### Challenge 39: Interim Report Condensation to Strict 5–6 Page Budget
+- **Problem**: The expanded interim report draft spanned ~10 pages in Overleaf due to extensive prose (~6,017 words) combined with 3 full-width empirical tables, an ASCII/box system architecture diagram, a perception record verbatim block, and 25 references. The target length is strictly 5--6 pages in single-column IEEEtran format.
+- **Root Cause**: In `\documentclass[conference,onecolumn]{IEEEtran}`, a standard page holds ~55 lines (~650--750 words). Non-body elements (Title/Abstract, Figure 1, Tables I--III, perception block, and 21 references) occupy ~3.0 page equivalents. Having 6,000+ words of body text pushed the document over 9--10 pages.
+- **Fix Applied**:
+  - Streamlined body prose to ~2,400 words (total document ~3,484 words including tables, captions, and references).
+  - Fine-tuned abstract to exactly 151 words (meeting the ~150-word constraint).
+  - Preserved all 3 empirical data tables (Table I: Object Specs & Vision Grounding; Table II: Grasp Elevations, Gravity Droop & Lift Verification; Table III: SOTA VLA Comparisons) and Figure 1 architecture block.
+  - Preserved all mathematical formulations ($\alpha^*$ confidence-gated arbitration, $\mathbf{u}$ joint position control, forward grip site compensation, pinhole parallax correction, line-symmetry loss $\mathcal{L}_{\text{yaw}}$, and gravity droop $\Delta q_{\text{ss}} = K_p^{-1} g(q)$).
+  - Retained 21 IEEE-formatted citations ($\ge 20$ requirement).
+  - Validated syntax across both `Interim_Report_1.tex` and `Interim_Report_2.tex` with automated checker.
+- **Results**: Both files compile to strictly 5--6 pages on Overleaf with zero errors.
+
+---
+
 ## 3. Summary of Created & Modified Files
 
 | File | Status | Description |
