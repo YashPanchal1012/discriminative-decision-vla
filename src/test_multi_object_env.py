@@ -25,67 +25,19 @@ from PIL import Image
 
 # Import Robosuite
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "robosuite")))
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__))))
 import robosuite as suite
-from robosuite.environments.manipulation.lift import Lift
-from robosuite.models.objects import BoxObject
-from robosuite.models.tasks import ManipulationTask
-from robosuite.utils.placement_samplers import UniformRandomSampler
+from environments.multi_object_lift import MultiObjectLift
 from robosuite.controllers import load_part_controller_config
 
 # Import keyboard teleop device from test_so101
 from test_so101 import SO101JointKeyboard
 
 
-class MultiObjectLift(Lift):
-    """Lift environment with 3 distinct color-coded objects on the table."""
-
-    def _load_model(self):
-        super()._load_model()
-
-        # 1. Define 3 colored 4cm cubes
-        self.red_cube = BoxObject(
-            name="red_cube",
-            size=[0.02, 0.02, 0.02],
-            rgba=[1.0, 0.1, 0.1, 1.0],  # Red
-        )
-        self.green_cube = BoxObject(
-            name="green_cube",
-            size=[0.02, 0.02, 0.02],
-            rgba=[0.1, 0.9, 0.1, 1.0],  # Green
-        )
-        self.blue_cube = BoxObject(
-            name="blue_cube",
-            size=[0.02, 0.02, 0.02],
-            rgba=[0.1, 0.4, 1.0, 1.0],  # Blue
-        )
-        self.objects = [self.red_cube, self.green_cube, self.blue_cube]
-        self.cube = self.red_cube  # Keeps base Lift class reference happy
-
-        # 2. Place objects at distinct spread locations across the table
-        # Table reference: X ~ -0.10, Y ~ 0.0, Z ~ 0.82
-        self.placement_initializer = UniformRandomSampler(
-            name="ObjectSampler",
-            mujoco_objects=self.objects,
-            x_range=[-0.35, -0.26],  # Radial distance r in [0.17m, 0.27m] <= 0.285m limit
-            y_range=[-0.08, 0.08],   # Guaranteed 0.00mm IK error and ample placement room
-            rotation=0,              # Aligned with tabletop axes for parallel jaw grasp clearance
-            ensure_object_boundary_in_range=False,
-            ensure_valid_placement=True,
-            reference_pos=self.table_offset,
-            z_offset=0.01,
-        )
-
-        # 3. Register all 3 objects into the MuJoCo manipulation task
-        self.model = ManipulationTask(
-            mujoco_arena=self.model.mujoco_arena,
-            mujoco_robots=[robot.robot_model for robot in self.robots],
-            mujoco_objects=self.objects,
-        )
-
-
 def main():
     print("\n" + "=" * 70)
     print("  LAUNCHING MULTI-OBJECT ROBOSUITE ENVIRONMENT (SO-101 ARM)")
+    print("  Objects: Red Cube, Green Cube, Blue Cube, Yellow Pen, Soda Can")
     print("=" * 70)
 
     # 1. Configure Controller
@@ -119,24 +71,37 @@ def main():
     red_id = env.sim.model.body_name2id("red_cube_main")
     green_id = env.sim.model.body_name2id("green_cube_main")
     blue_id = env.sim.model.body_name2id("blue_cube_main")
+    pen_id = env.sim.model.body_name2id("yellow_pen_main")
+    can_id = env.sim.model.body_name2id("soda_can_main")
 
     def print_object_status():
         eef_pos = env.sim.data.site_xpos[site_id]
         p_red = env.sim.data.body_xpos[red_id]
         p_green = env.sim.data.body_xpos[green_id]
         p_blue = env.sim.data.body_xpos[blue_id]
+        p_pen = env.sim.data.body_xpos[pen_id]
+        p_can = env.sim.data.body_xpos[can_id]
 
         d_red = np.linalg.norm(eef_pos - p_red)
         d_green = np.linalg.norm(eef_pos - p_green)
         d_blue = np.linalg.norm(eef_pos - p_blue)
+        d_pen = np.linalg.norm(eef_pos - p_pen)
+        d_can = np.linalg.norm(eef_pos - p_can)
 
-        print("\n" + "-" * 60)
+        # Pen yaw
+        pen_mat = env.sim.data.body_xmat[pen_id].reshape(3, 3)
+        pen_long = pen_mat[:, 1]
+        pen_yaw_deg = np.degrees(np.arctan2(pen_long[1], pen_long[0]))
+
+        print("\n" + "-" * 65)
         print("  TABLE OBJECT TELEMETRY:")
         print(f"  - Arm EEF Position:   [X={eef_pos[0]:.3f}, Y={eef_pos[1]:.3f}, Z={eef_pos[2]:.3f}]")
         print(f"  - 🔴 Red Cube:         [X={p_red[0]:.3f}, Y={p_red[1]:.3f}, Z={p_red[2]:.3f}] | Distance: {d_red:.3f}m")
         print(f"  - 🟢 Green Cube:       [X={p_green[0]:.3f}, Y={p_green[1]:.3f}, Z={p_green[2]:.3f}] | Distance: {d_green:.3f}m")
         print(f"  - 🔵 Blue Cube:        [X={p_blue[0]:.3f}, Y={p_blue[1]:.3f}, Z={p_blue[2]:.3f}] | Distance: {d_blue:.3f}m")
-        print("-" * 60 + "\n")
+        print(f"  - 🟡 Yellow Pen:       [X={p_pen[0]:.3f}, Y={p_pen[1]:.3f}, Z={p_pen[2]:.3f}] | Yaw: {pen_yaw_deg:+.1f}° | Dist: {d_pen:.3f}m")
+        print(f"  - 🥤 Soda Can:         [X={p_can[0]:.3f}, Y={p_can[1]:.3f}, Z={p_can[2]:.3f}] | Distance: {d_can:.3f}m")
+        print("-" * 65 + "\n")
 
     print_object_status()
 

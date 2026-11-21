@@ -67,29 +67,33 @@ PLANNING_SYSTEM_PROMPT = """You are the High-Level Semantic Planner in a hierarc
 
 You are provided with TWO complementary synchronized camera views:
 - Camera View 1 (Side Profile): Clearly shows vertical elevation Z, table contact (table surface Z=0.80m), and lifting height.
-- Camera View 2 (Top Overhead Birdview): Clearly shows horizontal X-Y table alignment, planar reach, and gripper jaws relative to the target cube. Note: When hovering or descending directly above the target cube, the gripper jaws will be centered directly over it and may enclose or cover it from above.
+- Camera View 2 (Top Overhead Birdview): Clearly shows horizontal X-Y table alignment, planar reach, and gripper jaws relative to the target object. Note: When hovering or descending directly above the target object, the gripper jaws will be centered directly over it and may enclose or cover it from above.
+
+Tabletop Objects:
+- Color-coded Cubes (Red, Green, Blue): 4cm x 4cm x 4cm (top face at Z ~ 0.84m, grasp elevation Z ~ 0.875m)
+- Slender Yellow Pen: 10cm x 1.4cm x 1.4cm (top face at Z ~ 0.824m, grasp elevation Z ~ 0.815m - 0.835m)
+- Soda Can: 7cm height, 3cm diameter (top face at Z ~ 0.89m, grasp elevation Z ~ 0.855m)
 
 Environment Reference Coordinates:
 - Table surface elevation: Z ~ 0.80 m
-- Cube size: 4cm x 4cm x 4cm (top face at Z ~ 0.84m)
 - Pre-grasp hover elevation: Z ~ 0.96 m
-- Grasp elevation: Z ~ 0.875 m
-- Lifted elevation: Z >= 0.94 m
+- Grasp elevation: Z ~ 0.815 m - 0.875 m
+- Lifted elevation: Z >= 0.93 m
 
 Decision Criteria for Sub-Goal Primitives:
-1. "APPROACH_PRE_GRASP": Arm is in retracted/ready pose (Planar distance > 3cm or EEF Z > 1.05m). Gripper is not yet positioned over the target cube. Needs to move directly above the target cube.
-2. "DESCEND_TO_OBJECT": Gripper is hovering directly above the target cube (Planar error < 2.5cm, EEF Z ~ 0.95m - 1.00m) with open jaws. Needs to descend vertically to grasp level (Z ~ 0.875m).
-3. "GRASP_OBJECT": Gripper is lowered to grasp level (EEF Z ~ 0.875m) flanking both sides of the cube with open jaws. Needs to actuate jaws to grasp.
-4. "LIFT_OBJECT": Gripper jaws are clamped firmly on the cube (gripper ~ 0.20 - 0.45) at table level. Needs to elevate vertically to hover height (Z ~ 0.96m).
-5. "HOLD_STABLE": Gripper is elevated high (EEF Z > 0.94m) and jaws are clamped on the cube (0.20 - 0.45) holding the cube aloft in mid-air. Task successfully completed.
-6. "RECOVERY_REOPEN": Grasp missed (gripper closed empty <= 0.05), or dropped while cube remains on table. Needs to reopen gripper and re-align.
+1. "APPROACH_PRE_GRASP": Arm is in retracted/ready pose (Planar distance > 3cm or EEF Z > 1.05m). Gripper is not yet positioned over the target object. Needs to move directly above the target object.
+2. "DESCEND_TO_OBJECT": Gripper is hovering directly above the target object (Planar error < 2.5cm, EEF Z ~ 0.95m - 1.00m) with open jaws. Needs to descend vertically to grasp level (Z ~ 0.815m - 0.875m).
+3. "GRASP_OBJECT": Gripper is lowered to grasp level flanking both sides of the object with open jaws. Needs to actuate jaws to grasp.
+4. "LIFT_OBJECT": Gripper jaws are clamped firmly on the object at table level. Needs to elevate vertically to hover height (Z ~ 0.96m).
+5. "HOLD_STABLE": Gripper is elevated high (EEF Z > 0.92m) and jaws are clamped on the object holding it aloft in mid-air. Task successfully completed.
+6. "RECOVERY_REOPEN": Grasp missed (gripper closed empty), or dropped while object remains on table. Needs to reopen gripper and re-align.
 
 You MUST structure your response strictly as valid JSON with "reasoning" FIRST:
 {
   "reasoning": {
     "side_view_elevation": "<Analyze elevation Z and vertical progress from Camera View 1>",
     "top_view_alignment": "<Analyze X-Y centering and jaw alignment from Camera View 2>",
-    "gripper_status": "<Analyze jaw aperture: open, clamped on cube, or closed empty>",
+    "gripper_status": "<Analyze jaw aperture: open, clamped on object, or closed empty>",
     "deduced_stage": "<Which manipulation stage was just completed and which is current?>"
   },
   "visual_state": {
@@ -240,6 +244,7 @@ class SO101InteractiveKeyboard:
         self._plan_requested = False
         self._custom_prompt_requested = False
         self._execute_requested = False
+        self.pending_target = None
         self.gripper_closed = False
         self.target_qpos = np.array([0.80, -0.30, 0.80, -0.30, 0.0], dtype=float)
         self.joint_limits = [
@@ -315,12 +320,29 @@ class SO101InteractiveKeyboard:
             self._execute_requested = True
         elif norm_key in ("num_0", "g") or key == Key.space:
             self.gripper_closed = not self.gripper_closed
+        elif norm_key == "1":
+            self.pending_target = "red"
+        elif norm_key == "2":
+            self.pending_target = "green"
+        elif norm_key == "3":
+            self.pending_target = "blue"
+        elif norm_key in ("4", "y"):
+            self.pending_target = "yellow"
+        elif norm_key in ("5", "c"):
+            self.pending_target = "soda"
         else:
             self._pressed_keys.add(norm_key)
 
     def _on_release(self, key):
         norm_key = self._normalize_key(key)
         self._pressed_keys.discard(norm_key)
+
+    def check_target_switch(self) -> Optional[str]:
+        if self.pending_target is not None:
+            t = self.pending_target
+            self.pending_target = None
+            return t
+        return None
 
     def check_plan_trigger(self) -> bool:
         if self._plan_requested:
@@ -646,20 +668,21 @@ def main():
     parser.add_argument("--vlm_model", type=str, default="gemini-3.5-flash-lite", help="Gemini model slug (default: 'gemini-3.5-flash-lite' for ~2s latency; 'gemini-4-hydrogen' for deep reasoning)")
     parser.add_argument("--local_model_id", type=str, default="Qwen/Qwen2.5-VL-3B-Instruct", help="Hugging Face model ID for local VLM (default: 'Qwen/Qwen2.5-VL-3B-Instruct')")
     parser.add_argument("--auto", action="store_true", help="Automatically execute winner primitives in closed-loop until task completion")
-    parser.add_argument("--target_color", choices=["red", "green", "blue"], default="red", help="Initial target cube color (default: 'red')")
+    parser.add_argument("--target_color", choices=["red", "green", "blue", "yellow", "pen", "can", "soda"], default="red", help="Initial target object (default: 'red')")
     args = parser.parse_args()
 
     # 1. Initialize Controller
     joint_config = load_part_controller_config(default_controller="JOINT_POSITION")
     joint_config["gripper"] = {"type": "GRIP"}
-    joint_config["kp"] = 300
+    joint_config["kp_limits"] = [0, 2000]
+    joint_config["kp"] = 600
     joint_config["input_type"] = "absolute"
     controller_configs = {"type": "BASIC", "body_parts": {"right": joint_config}}
 
     # 2. Make Robosuite Environment
     if args.env == "multi":
-        from test_multi_object_env import MultiObjectLift
-        print("[Robosuite] Launching Multi-Object Lift simulation (Red, Green, Blue cubes) with SO-101 arm...")
+        from environments.multi_object_lift import MultiObjectLift
+        print("[Robosuite] Launching Multi-Object Lift simulation (Red/Green/Blue cubes, Yellow Pen, Soda Can) with SO-101 arm...")
         env = MultiObjectLift(
             robots="SO101",
             has_renderer=True,            # Onscreen interactive GLFW window
@@ -762,6 +785,19 @@ def main():
             return results
         return None
 
+    def format_instruction(target_desc: str) -> str:
+        t = target_desc.lower()
+        if "pen" in t or "yellow" in t:
+            return "Pick up the yellow pen and lift it up"
+        elif "can" in t or "soda" in t or "coke" in t:
+            return "Pick up the soda can and lift it up"
+        elif "green" in t:
+            return "Pick up the green cube and lift it up"
+        elif "blue" in t:
+            return "Pick up the blue cube and lift it up"
+        else:
+            return "Pick up the red cube and lift it up"
+
     print("\n" + "=" * 70)
     print("  INTERACTIVE SESSION READY! (Single Continuous Session)")
     print("=" * 70)
@@ -775,6 +811,12 @@ def main():
     print("  - Reset Scene:              Numpad .")
     print("  - Trigger VLM Plan:         Numpad 5 (or 'P')")
     print("  - Execute Winner Primitive: Numpad + (or 'X' / Enter)")
+    print("\nTARGET SWITCHING KEYS (Press anytime to switch active target):")
+    print("  - Key '1': 🔴 Red Cube")
+    print("  - Key '2': 🟢 Green Cube")
+    print("  - Key '3': 🔵 Blue Cube")
+    print("  - Key '4' (or 'Y'): 🟡 Yellow Pen (with oriented grasp)")
+    print("  - Key '5' (or 'C'): 🥤 Soda Can")
     print("\nSTANDARD CONTROLS (Use with terminal focused):")
     print("  - Joint 1: Left / Right Arrow | Joint 2: Up / Down Arrow")
     print("  - Joint 3: A / D              | Joint 4: W / S")
@@ -799,6 +841,15 @@ def main():
                 obs = env.reset()
                 device.reset_state()
                 continue
+
+            # Check dynamic target switch key
+            new_target = device.check_target_switch()
+            if new_target is not None and new_target != current_target_color:
+                current_target_color = new_target
+                controller.cached_target_xy = None
+                controller.cached_target_yaw = 0.0
+                print(f"\n[Target Switched] Active object: >>> {current_target_color.upper()} <<<")
+                print(f"                 Default command: '{format_instruction(current_target_color)}'\n")
 
             # Check if previous background VLM query completed
             if active_future is not None and active_future.done():
@@ -837,7 +888,7 @@ def main():
 
                     # Handle Auto Mode
                     if args.auto and last_winner_primitive:
-                        print(f"[AUTO EXECUTION] Executing winner primitive: >>> {last_winner_primitive} <<<...")
+                        print(f"[AUTO EXECUTION] Executing winner primitive: >>> {last_winner_primitive} <<< (Target: {current_target_color})...")
                         exec_res = controller.execute_primitive(
                             last_winner_primitive,
                             target_color=current_target_color,
@@ -899,10 +950,14 @@ def main():
 
                     # Ground target position and calculate alignment error
                     target_xy = controller.cached_target_xy
+                    target_yaw = controller.cached_target_yaw
                     if target_xy is None:
-                        target_xy = controller.vision.locate_target(top_arr, current_target_color)
-                        if target_xy is not None:
+                        loc = controller.vision.locate_target(top_arr, current_target_color)
+                        if loc is not None:
+                            target_xy = (loc[0], loc[1])
+                            target_yaw = loc[2]
                             controller.cached_target_xy = target_xy
+                            controller.cached_target_yaw = target_yaw
 
                     err_xy_mm = 0.0
                     is_aligned = False
@@ -911,11 +966,11 @@ def main():
                         err_xy_mm = err_xy * 1000.0
                         is_aligned = (err_xy < 0.025) and (abs(eef_pos[2] - controller.ELEVATION_HOVER) < 0.040)
 
-                    instruction_text = f"Pick up the {current_target_color} cube and lift it up"
+                    instruction_text = format_instruction(current_target_color)
                     print(f"\n[Planner #{query_counter}] Dual-camera snapshot captured (Side + Top View).")
                     print(f"             EEF Z={eef_pos[2]:.3f}m, Gripper={gripper_qpos:.2f} | Saved: {dual_path}")
                     if target_xy is not None:
-                        print(f"             Target [{current_target_color}]: X={target_xy[0]:.3f}m, Y={target_xy[1]:.3f}m | Planar Error: {err_xy_mm:.1f}mm (Aligned: {is_aligned})")
+                        print(f"             Target [{current_target_color}]: X={target_xy[0]:.3f}m, Y={target_xy[1]:.3f}m, Yaw={np.degrees(target_yaw):+.1f}° | Planar Error: {err_xy_mm:.1f}mm (Aligned: {is_aligned})")
                     print(f"             Instruction: '{instruction_text}'")
                     print(f"             Submitting to {args.backend} + {args.decision_backend} in background worker (simulation continues running at 20 FPS)...")
 
@@ -952,15 +1007,25 @@ def main():
                     print("\n[Custom Prompt Triggered] Enter your prompt below (or press Enter for default):")
                     custom_text = input("User Prompt > ").strip()
                     if not custom_text:
-                        custom_text = f"Pick up the {current_target_color} cube and lift it up"
+                        custom_text = format_instruction(current_target_color)
 
                     # Dynamically update target color based on instruction
-                    if "green" in custom_text.lower():
+                    low = custom_text.lower()
+                    if "pen" in low or "yellow" in low:
+                        current_target_color = "yellow"
+                        controller.cached_target_xy = None
+                    elif "can" in low or "soda" in low or "coke" in low:
+                        current_target_color = "soda"
+                        controller.cached_target_xy = None
+                    elif "green" in low:
                         current_target_color = "green"
-                    elif "blue" in custom_text.lower():
+                        controller.cached_target_xy = None
+                    elif "blue" in low:
                         current_target_color = "blue"
-                    elif "red" in custom_text.lower():
+                        controller.cached_target_xy = None
+                    elif "red" in low:
                         current_target_color = "red"
+                        controller.cached_target_xy = None
 
                     query_counter += 1
                     side_arr = env.sim.render(camera_name="sideview", height=512, width=512)[::-1, :, :]
@@ -979,10 +1044,14 @@ def main():
                     canvas.save(dual_path)
 
                     target_xy = controller.cached_target_xy
+                    target_yaw = controller.cached_target_yaw
                     if target_xy is None:
-                        target_xy = controller.vision.locate_target(top_arr, current_target_color)
-                        if target_xy is not None:
+                        loc = controller.vision.locate_target(top_arr, current_target_color)
+                        if loc is not None:
+                            target_xy = (loc[0], loc[1])
+                            target_yaw = loc[2]
                             controller.cached_target_xy = target_xy
+                            controller.cached_target_yaw = target_yaw
 
                     err_xy_mm = 0.0
                     is_aligned = False
