@@ -884,6 +884,25 @@ def main():
                     else:
                         last_winner_primitive = sys1_choice or "APPROACH_PRE_GRASP"
 
+                    # Anti-Loop Progression Guard: Check physical robot telemetry to advance stage
+                    eef_now = env.sim.data.site_xpos[site_id].copy()
+                    grip_q_now = controller.get_gripper_qpos()
+                    target_cached = controller.cached_target_xy
+                    planar_err_m = np.linalg.norm(eef_now[:2] - np.array(target_cached)) if target_cached is not None else 999.0
+
+                    if last_winner_primitive == "APPROACH_PRE_GRASP" and planar_err_m < 0.025 and abs(eef_now[2] - controller.ELEVATION_HOVER) < 0.040 and grip_q_now > 0.8:
+                        print(f"  [Progression Guard] Arm is already hovering above target ({planar_err_m*1000:.1f}mm error). Advancing >>> DESCEND_TO_OBJECT <<<")
+                        last_winner_primitive = "DESCEND_TO_OBJECT"
+                    elif last_winner_primitive == "DESCEND_TO_OBJECT" and eef_now[2] <= (controller.cached_grasp_z + 0.065) and grip_q_now > 0.8:
+                        print(f"  [Progression Guard] Arm is lowered at grasp elevation Z={eef_now[2]:.3f}m. Advancing >>> GRASP_OBJECT <<<")
+                        last_winner_primitive = "GRASP_OBJECT"
+                    elif last_winner_primitive == "GRASP_OBJECT" and grip_q_now > -0.173:
+                        print(f"  [Progression Guard] Object clamped in jaws (servo={grip_q_now:.3f}). Advancing >>> LIFT_OBJECT <<<")
+                        last_winner_primitive = "LIFT_OBJECT"
+                    elif last_winner_primitive == "LIFT_OBJECT" and eef_now[2] >= 0.915 and grip_q_now > -0.173:
+                        print(f"  [Progression Guard] Object elevated to Z={eef_now[2]:.3f}m. Advancing >>> HOLD_STABLE <<<")
+                        last_winner_primitive = "HOLD_STABLE"
+
                     print(f"  >>> Next Action: [{last_winner_primitive}] (Press 'X' or Enter to execute) <<<\n")
 
                     # Handle Auto Mode
@@ -898,7 +917,13 @@ def main():
                             env.sim.data.qpos[env.robots[0].joint_indexes],
                             gripper_closed=(controller.get_gripper_qpos() < 0.8),
                         )
-                        if not plan.get("is_task_complete") and last_winner_primitive != "HOLD_STABLE":
+                        if last_winner_primitive == "HOLD_STABLE":
+                            print("\n" + "=" * 65)
+                            print(f"  [TASK COMPLETE] Object '{current_target_color.upper()}' lifted and held stable! Auto session finished.")
+                            print("=" * 65 + "\n")
+                            auto_trigger_pending = False
+                        elif not plan.get("is_task_complete"):
+                            time.sleep(0.5)
                             auto_trigger_pending = True
                 except Exception as e:
                     print(f"\n[Planner Error] Query failed: {e}")
@@ -952,12 +977,19 @@ def main():
                     target_xy = controller.cached_target_xy
                     target_yaw = controller.cached_target_yaw
                     if target_xy is None:
-                        loc = controller.vision.locate_target(top_arr, current_target_color)
+                        # Ensure completely unobstructed overhead view by parking arm if needed
+                        top_arr_clean = env.sim.render(camera_name="birdview", height=512, width=512)[::-1, :, :]
+                        loc = controller.vision.locate_target(top_arr_clean, current_target_color)
+                        if loc is None:
+                            controller.park()
+                            top_arr_clean = env.sim.render(camera_name="birdview", height=512, width=512)[::-1, :, :]
+                            loc = controller.vision.locate_target(top_arr_clean, current_target_color)
                         if loc is not None:
                             target_xy = (loc[0], loc[1])
                             target_yaw = loc[2]
                             controller.cached_target_xy = target_xy
                             controller.cached_target_yaw = target_yaw
+                            print(f"             [Grounding] Acquired '{current_target_color}' at X={target_xy[0]:.3f}m, Y={target_xy[1]:.3f}m, Yaw={np.degrees(target_yaw):+.1f}°")
 
                     err_xy_mm = 0.0
                     is_aligned = False
