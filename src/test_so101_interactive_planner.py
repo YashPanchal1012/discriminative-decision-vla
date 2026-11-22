@@ -425,6 +425,7 @@ class VLMPlannerEngine:
         vlm_model: str = "gemini-3.5-flash-lite",
         model_id: str = "qwen/qwen-2.5-vl-72b-instruct",
         local_model_id: str = "Qwen/Qwen2.5-VL-3B-Instruct",
+        colab_url: Optional[str] = None,
     ):
         self.backend = backend
         self.model = None
@@ -433,6 +434,7 @@ class VLMPlannerEngine:
         self.vlm_model = vlm_model
         self.model_id = model_id
         self.local_model_id = local_model_id
+        self.colab_url = colab_url or os.environ.get("COLAB_VLM_URL")
         self._init_model()
 
     def _init_model(self):
@@ -492,6 +494,13 @@ class VLMPlannerEngine:
                     "\n[Planner Init Error] No OpenRouter API key found! Please set OPENROUTER_API_KEY or pass via --api_key."
                 )
             print(f"[Planner Init] Connected to OpenRouter API (model: {self.model_id}).")
+        elif self.backend == "colab":
+            self.colab_url = self.colab_url or os.environ.get("COLAB_VLM_URL")
+            if not self.colab_url:
+                raise ValueError(
+                    "\n[Planner Init Error] No Colab VLM URL provided! Pass --colab_url or set COLAB_VLM_URL."
+                )
+            print(f"[Planner Init] Connected to remote Colab Qwen2.5-VL server at {self.colab_url}")
 
     def query(
         self,
@@ -613,7 +622,30 @@ class VLMPlannerEngine:
             raw = response.choices[0].message.content.strip()
             return extract_json(raw)
 
-        return {}
+        elif self.backend == "colab":
+            try:
+                from planning.colab_vlm_client import ColabVLMClient
+            except ImportError:
+                from src.planning.colab_vlm_client import ColabVLMClient
+            c_client = ColabVLMClient(endpoint_url=self.colab_url)
+            telemetry = {
+                "eef_elevation": eef_pos[2],
+                "gripper_aperture": gripper_qpos,
+                "planar_error_mm": err_xy_mm,
+                "is_aligned": is_aligned,
+            }
+            res = c_client.plan(img_top, img_side, instruction, telemetry)
+            if res and res.get("plan"):
+                return res["plan"]
+            elif res and res.get("raw_output"):
+                import re
+                match = re.search(r"```json\s*(\{.*?\})\s*```", res["raw_output"], re.DOTALL)
+                if match:
+                    try:
+                        return json.loads(match.group(1))
+                    except Exception:
+                        pass
+            return {}
 
 
 def print_plan_banner(plan: dict, decision_res: Optional[Any], elapsed: float, query_id: int):
@@ -660,7 +692,8 @@ def main():
     import argparse
 
     parser = argparse.ArgumentParser(description="Live Robosuite session with real-time VLM planner.")
-    parser.add_argument("--backend", choices=["local_qwen", "gemini", "openrouter", "none"], default="gemini")
+    parser.add_argument("--backend", choices=["local_qwen", "gemini", "openrouter", "colab", "none"], default="gemini")
+    parser.add_argument("--colab_url", type=str, default=None, help="Remote Colab VLM server endpoint URL")
     parser.add_argument("--api_key", type=str, default=None)
     parser.add_argument("--model_id", type=str, default="qwen/qwen-2.5-vl-72b-instruct", help="Model slug for OpenRouter (e.g. qwen/qwen-2.5-vl-72b-instruct or nvidia/nemotron-3.5-super-vl:free)")
     parser.add_argument("--env", choices=["single", "multi"], default="multi", help="Table setup: 'multi' (Red, Green, Blue) or 'single' (1 Red cube)")
@@ -669,6 +702,12 @@ def main():
     parser.add_argument("--local_model_id", type=str, default="Qwen/Qwen2.5-VL-3B-Instruct", help="Hugging Face model ID for local VLM (default: 'Qwen/Qwen2.5-VL-3B-Instruct')")
     parser.add_argument("--auto", action="store_true", help="Automatically execute winner primitives in closed-loop until task completion")
     parser.add_argument("--target_color", choices=["red", "green", "blue", "yellow", "pen", "can", "soda"], default="red", help="Initial target object (default: 'red')")
+    parser.add_argument(
+        "--perception",
+        choices=["hsv", "vlm", "hybrid"],
+        default="hsv",
+        help="Target perception method: 'hsv' (classical color thresholding), 'vlm' (zero-shot visual grounding from raw RGB), or 'hybrid' (VLM with HSV fallback)",
+    )
     args = parser.parse_args()
 
     # 1. Initialize Controller
@@ -718,8 +757,26 @@ def main():
     obs = env.reset()
     device.sync_qpos(env.sim.data.qpos[env.robots[0].joint_indexes], gripper_closed=False)
 
-    # Initialize Primitive Motion Controller
-    controller = SO101PrimitiveController(env)
+    # Resolve API Key for VLM Planner / Perception
+    api_key = args.api_key
+    if args.backend == "gemini" or args.perception in ["vlm", "hybrid"]:
+        api_key = (
+            api_key
+            or os.environ.get("GEMINI_API_KEY")
+            or os.environ.get("GOOGLE_API_KEY")
+        )
+    elif args.backend == "openrouter":
+        api_key = api_key or os.environ.get("OPENROUTER_API_KEY")
+
+    # Initialize Primitive Motion Controller with selected perception backend
+    visual_grounding = OverheadVisualGrounding(
+        perception_mode=args.perception,
+        vlm_model=args.vlm_model,
+        api_key=api_key,
+        colab_url=args.colab_url,
+    )
+    controller = SO101PrimitiveController(env, visual_grounding=visual_grounding)
+    print(f"[Controller] Initialized SO101PrimitiveController with perception mode: '{args.perception.upper()}'")
     last_winner_primitive = None
     current_target_color = args.target_color
     auto_trigger_pending = bool(args.auto)
@@ -731,21 +788,13 @@ def main():
     active_future = None
 
     if args.backend != "none":
-        api_key = args.api_key
-        if args.backend == "gemini":
-            api_key = (
-                api_key
-                or os.environ.get("GEMINI_API_KEY")
-                or os.environ.get("GOOGLE_API_KEY")
-            )
-        elif args.backend == "openrouter":
-            api_key = api_key or os.environ.get("OPENROUTER_API_KEY")
         planner = VLMPlannerEngine(
             backend=args.backend,
             api_key=api_key,
             vlm_model=args.vlm_model,
             model_id=args.model_id,
             local_model_id=args.local_model_id,
+            colab_url=args.colab_url,
         )
 
     # 4. Initialize Decision Client(s)

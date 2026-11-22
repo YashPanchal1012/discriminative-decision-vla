@@ -14,8 +14,17 @@ from robosuite.controllers import load_part_controller_config
 from controllers.primitive_controller import SO101PrimitiveController, OverheadVisualGrounding
 
 def main():
+    import argparse
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--perception", choices=["hsv", "vlm", "hybrid"], default="hsv", help="Perception mode: 'hsv', 'vlm', or 'hybrid'")
+    parser.add_argument("--vlm_model", type=str, default="gemini-3.5-flash-lite", help="VLM model for visual grounding")
+    parser.add_argument("--colab_url", type=str, default=None, help="Remote Colab VLM server endpoint URL")
+    args = parser.parse_args()
+
     print("=" * 65)
-    print("Testing SO101PrimitiveController & OverheadVisualGrounding")
+    print(f"Testing SO101PrimitiveController & OverheadVisualGrounding [{args.perception.upper()}]")
+    if args.colab_url:
+        print(f"Colab VLM Endpoint: {args.colab_url}")
     print("=" * 65)
 
     # 1. Setup Robosuite MultiObjectLift Environment
@@ -39,16 +48,23 @@ def main():
     env.reset()
 
     # 2. Instantiate Controller
-    controller = SO101PrimitiveController(env)
+    vision = OverheadVisualGrounding(
+        perception_mode=args.perception,
+        vlm_model=args.vlm_model,
+        colab_url=args.colab_url,
+    )
+    controller = SO101PrimitiveController(env, visual_grounding=vision)
     print(f"Initial Arm EEF: {controller.get_eef_position()}")
     print(f"Initial Gripper Servo: {controller.get_gripper_qpos():.3f}")
 
     # 3. Test Overhead Vision Grounding for All 5 Objects
     controller.park()
     top_arr = env.sim.render(camera_name="birdview", height=512, width=512)[::-1, :, :]
+    import time
     for target in ["red", "green", "blue", "yellow", "soda"]:
         coords = controller.vision.locate_target(top_arr, target)
         print(f"Vision Located '{target}' at table coords: {coords}")
+        time.sleep(1.2)
 
     # 4. Test Primitive 1: APPROACH_PRE_GRASP (Red Cube)
     res_app = controller.execute_primitive("APPROACH_PRE_GRASP", target_color="red")

@@ -9,10 +9,13 @@ Designed for 100% Sim-to-Real Transferability:
     2. Vision: 2D pixel alignment from calibrated overhead camera (birdview).
 - Uses Absolute Joint Position Control with S-curve kinematic trajectories.
 """
+import os
+import json
 import time
 from typing import Optional, Tuple, Dict, Any, List
 import numpy as np
 import cv2
+from PIL import Image
 from scipy.optimize import minimize
 
 
@@ -29,6 +32,10 @@ class OverheadVisualGrounding:
         cam_pos: np.ndarray = np.array([-0.2, 0.0, 3.0]),
         cube_top_z: float = 0.840,
         fovy: float = 45.0,
+        perception_mode: str = "hsv",
+        vlm_model: str = "gemini-3.5-flash-lite",
+        api_key: Optional[str] = None,
+        colab_url: Optional[str] = None,
     ):
         self.img_width = img_width
         self.img_height = img_height
@@ -37,6 +44,15 @@ class OverheadVisualGrounding:
         self.fovy = fovy
         self.focal_length = (img_height / 2.0) / np.tan(np.deg2rad(fovy / 2.0))
         self.dz = cam_pos[2] - cube_top_z
+        self.perception_mode = perception_mode.lower()
+        self.vlm_model = vlm_model
+        self.api_key = api_key or os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
+        self.colab_url = colab_url or os.environ.get("COLAB_VLM_URL")
+        self.target_cache: Dict[str, Tuple[float, float, float]] = {}
+
+    def clear_cache(self):
+        """Clears cached target locations (e.g. after moving an object or resetting environment)."""
+        self.target_cache.clear()
 
     def detect_color_centroid(
         self, img_rgb: np.ndarray, color_name: str
@@ -84,7 +100,7 @@ class OverheadVisualGrounding:
                     world_x = self.cam_pos[0] + (v_c / self.focal_length) * self.dz
                     world_y = self.cam_pos[1] + (u_c / self.focal_length) * self.dz
                     # Enforce strict tabletop reachable workspace (rejects robot base at X=-0.44m)
-                    if -0.32 <= world_x <= -0.16 and -0.18 <= world_y <= 0.18:
+                    if -0.35 <= world_x <= -0.05 and -0.22 <= world_y <= 0.22:
                         rect = cv2.minAreaRect(cnt)
                         pts = cv2.boxPoints(rect)
                         d01 = float(np.linalg.norm(pts[0] - pts[1]))
@@ -113,14 +129,242 @@ class OverheadVisualGrounding:
         world_y = self.cam_pos[1] + (u_c / self.focal_length) * self.dz
         return float(world_x), float(world_y)
 
-    def locate_target(self, img_rgb: np.ndarray, target_desc: str) -> Optional[Tuple[float, float, float]]:
-        """Finds (X, Y, yaw_rad) world state of target from overhead RGB frame."""
-        res = self.detect_color_centroid(img_rgb, target_desc)
+    def ground_target_vlm(
+        self,
+        img_rgb: np.ndarray,
+        target_desc: str,
+        model: Optional[str] = None,
+        api_key: Optional[str] = None,
+    ) -> Optional[Tuple[float, float, float]]:
+        """
+        Zero-shot 2D visual grounding directly from raw overhead RGB frame using a VLM.
+        Takes raw 512x512 image without any HSV color filtering or morphological masks,
+        queries the model to predict normalized 2D bounding box [ymin, xmin, ymax, xmax] (0..1000)
+        and long-axis yaw orientation, projects the center pixel to 3D tabletop coordinates (world_x, world_y),
+        and verifies reachable tabletop bounds.
+        """
+        from PIL import Image
+        if isinstance(img_rgb, np.ndarray):
+            pil_img = Image.fromarray(img_rgb)
+        else:
+            pil_img = img_rgb
+
+        # Disambiguate simple color words into precise semantic object queries
+        t_clean = target_desc.lower().strip()
+        if t_clean in ["red", "green", "blue"]:
+            semantic_target = f"{t_clean} cube on the table"
+        elif "pen" in t_clean or t_clean == "yellow":
+            semantic_target = "slender yellow pen on the table (do not detect the yellow robot arm links)"
+        elif "can" in t_clean or "soda" in t_clean or "coke" in t_clean:
+            semantic_target = "cylindrical soda can on the table"
+        else:
+            semantic_target = target_desc
+
+        # 1. Prefer remote Colab Qwen2.5-VL server if configured
+        target_colab_url = self.colab_url or os.environ.get("COLAB_VLM_URL")
+        if target_colab_url:
+            try:
+                try:
+                    from planning.colab_vlm_client import ColabVLMClient
+                except ImportError:
+                    from src.planning.colab_vlm_client import ColabVLMClient
+                c_client = ColabVLMClient(endpoint_url=target_colab_url)
+                res = c_client.ground(pil_img, semantic_target)
+                if res and res.get("success"):
+                    box = res.get("box_2d_1000")
+                    conf = float(res.get("confidence", 0.85))
+                    yaw_deg = float(res.get("orientation_yaw_deg", 0.0))
+                    if box and len(box) == 4 and conf >= 0.35:
+                        ymin, xmin, ymax, xmax = [float(b) for b in box]
+                        if not ((xmax <= xmin) or (ymax <= ymin) or (xmax - xmin < 2 and ymax - ymin < 2) or (ymin <= 5 and xmin <= 5 and ymax >= 995 and xmax >= 995)):
+                            if max(box) <= 1.0:
+                                u_pred = ((xmin + xmax) / 2.0) * self.img_width
+                                v_pred = ((ymin + ymax) / 2.0) * self.img_height
+                            elif max(box) <= max(self.img_width, self.img_height):
+                                # Already in image pixel space (e.g. Qwen2.5-VL 512x512)
+                                u_pred = (xmin + xmax) / 2.0
+                                v_pred = (ymin + ymax) / 2.0
+                            else:
+                                # 0..1000 scale (e.g. Gemini 2D grounding)
+                                u_pred = ((xmin + xmax) / 2000.0) * self.img_width
+                                v_pred = ((ymin + ymax) / 2000.0) * self.img_height
+                            world_x, world_y = self.pixel_to_table_coords(u_pred, v_pred)
+                            yaw_rad = float(np.radians(yaw_deg))
+                            if -0.35 <= world_x <= -0.05 and -0.22 <= world_y <= 0.22:
+                                print(f"[Colab Qwen2.5-VL Grounding] Success: '{target_desc}' at pixel ({u_pred:.1f}, {v_pred:.1f}) -> World X={world_x:.4f}m, Y={world_y:.4f}m, Yaw={yaw_deg:+.1f}° ({res.get('inference_time_ms', 0)}ms)")
+                                return float(world_x), float(world_y), yaw_rad
+                            else:
+                                print(f"[Colab Qwen2.5-VL Grounding] Target grounded outside reachable workspace: X={world_x:.3f}m, Y={world_y:.3f}m")
+            except Exception as e:
+                print(f"[Colab Grounding Fallback] Warning: Colab VLM query failed ({e}), falling back to Gemini API.")
+
+        # 2. Fallback to Gemini API
+        effective_key = api_key or self.api_key or os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
+        if not effective_key:
+            print("[VLM Grounding] Error: No Gemini API key provided and Colab server unavailable. Skipping VLM grounding.")
+            return None
+
+        prompt = f"""You are a high-precision robotic vision system for an SO-101 manipulator.
+You are given a 512x512 overhead top-down camera view of a tabletop workspace.
+Target object to locate: "{semantic_target}"
+
+Locate the center of the target tabletop object ("{semantic_target}") on the table.
+CRITICAL: Do NOT select any parts of the robot arm or base (the robot arm is yellow and black). Select ONLY the target manipulation object resting on the table surface.
+Return ONLY valid JSON:
+{{
+  "target_name": "{semantic_target}",
+  "box_2d_1000": [ymin, xmin, ymax, xmax], // Bounding box normalized to 0..1000 (0=top/left, 1000=bottom/right)
+  "orientation_yaw_deg": 0.0, // For slender objects (pen/cylinder), angle of long axis in degrees (-90 to +90). For symmetric cubes, 0.0.
+  "confidence": 0.95
+}}
+"""
+        try:
+            from google import genai
+            from google.genai import types
+            client = genai.Client(api_key=effective_key)
+        except Exception as e:
+            print(f"[VLM Grounding] Failed to import google.genai: {e}")
+            return None
+
+        primary_model = model or self.vlm_model or "gemini-3.5-flash-lite"
+        candidate_models = [primary_model]
+        for fallback in ["gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-3.8-flash"]:
+            if fallback not in candidate_models:
+                candidate_models.append(fallback)
+
+        response = None
+        for m_name in candidate_models:
+            for attempt in range(2):
+                try:
+                    response = client.models.generate_content(
+                        model=m_name,
+                        contents=[pil_img, prompt],
+                        config=types.GenerateContentConfig(
+                            temperature=0.0,
+                            response_mime_type="application/json",
+                        ),
+                    )
+                    break
+                except Exception:
+                    time.sleep(1.0)
+            if response is not None and getattr(response, "text", None):
+                break
+
+        if response is None or not getattr(response, "text", None):
+            print(f"[VLM Grounding] Failed to query VLM across candidate models {candidate_models}.")
+            return None
+
+        raw_text = response.text.strip()
+        print(f"[VLM Grounding DEBUG] Query for '{target_desc}' ({semantic_target}): {raw_text[:120]}")
+        try:
+            data = json.loads(raw_text)
+        except Exception:
+            # Simple syntax repair
+            import re
+            cleaned = re.sub(r"^```[a-z]*\s*", "", raw_text)
+            cleaned = re.sub(r"\s*```$", "", cleaned)
+            try:
+                data = json.loads(cleaned)
+            except Exception as e:
+                print(f"[VLM Grounding] JSON parse error: {e}. Raw text: {raw_text[:120]}")
+                return None
+
+        confidence = float(data.get("confidence", 1.0))
+        if confidence < 0.35:
+            print(f"[VLM Grounding] Low confidence ({confidence:.2f}) returned for '{target_desc}'.")
+            return None
+
+        # Extract normalized coordinates
+        box = data.get("box_2d_1000") or data.get("box_2d")
+        if box and len(box) == 4:
+            ymin, xmin, ymax, xmax = [float(b) for b in box]
+            if (xmax <= xmin) or (ymax <= ymin) or (xmax - xmin < 2 and ymax - ymin < 2):
+                print(f"[VLM Grounding] Invalid empty bounding box returned: {box}")
+                return None
+            if ymin <= 5 and xmin <= 5 and ymax >= 995 and xmax >= 995:
+                print(f"[VLM Grounding] Full-frame box returned (undetected): {box}")
+                return None
+            if max(box) <= 1.0:
+                # 0..1 scale
+                u_pred = ((xmin + xmax) / 2.0) * self.img_width
+                v_pred = ((ymin + ymax) / 2.0) * self.img_height
+            elif max(box) <= max(self.img_width, self.img_height):
+                # 0..512 pixel space (e.g. Qwen2.5-VL)
+                u_pred = (xmin + xmax) / 2.0
+                v_pred = (ymin + ymax) / 2.0
+            else:
+                # 0..1000 scale (e.g. Gemini)
+                u_pred = ((xmin + xmax) / 2000.0) * self.img_width
+                v_pred = ((ymin + ymax) / 2000.0) * self.img_height
+        elif "center_pixel" in data and len(data["center_pixel"]) == 2:
+            cp = data["center_pixel"]
+            if cp[0] == 0 and cp[1] == 0:
+                print(f"[VLM Grounding] Invalid zero center pixel returned: {cp}")
+                return None
+            if max(cp) > 512.0:
+                u_pred = (float(cp[0]) / 1000.0) * self.img_width
+                v_pred = (float(cp[1]) / 1000.0) * self.img_height
+            else:
+                u_pred = float(cp[0])
+                v_pred = float(cp[1])
+        else:
+            print(f"[VLM Grounding] Missing bounding box or center pixel in response: {data}")
+            return None
+
+        world_x, world_y = self.pixel_to_table_coords(u_pred, v_pred)
+        yaw_deg = float(data.get("orientation_yaw_deg", 0.0))
+        yaw_rad = float(np.radians(yaw_deg))
+
+        # Enforce strict tabletop reachable workspace bounds
+        if -0.35 <= world_x <= -0.05 and -0.22 <= world_y <= 0.22:
+            print(f"[VLM Grounding] Success: '{target_desc}' at pixel ({u_pred:.1f}, {v_pred:.1f}) -> World X={world_x:.4f}m, Y={world_y:.4f}m, Yaw={yaw_deg:+.1f}°")
+            return float(world_x), float(world_y), float(yaw_rad)
+        else:
+            print(f"[VLM Grounding] Target '{target_desc}' grounded outside reachable workspace: X={world_x:.3f}m, Y={world_y:.3f}m")
+            return None
+
+    def locate_target(
+        self,
+        img_rgb: np.ndarray,
+        target_desc: str,
+        mode: Optional[str] = None,
+        use_cache: bool = True,
+    ) -> Optional[Tuple[float, float, float]]:
+        """
+        Finds (X, Y, yaw_rad) world state of target from overhead RGB frame.
+        Supports:
+          - 'vlm': Direct zero-shot visual grounding on raw RGB frame without color masks.
+          - 'hybrid': Attempts VLM grounding first; falls back to classical HSV on failure.
+          - 'hsv': Classical HSV color segmentation and oriented bounding box fitting.
+        """
+        target_key = target_desc.lower().strip()
+        if use_cache and target_key in self.target_cache:
+            return self.target_cache[target_key]
+
+        active_mode = (mode or self.perception_mode).lower()
+
+        res = None
+        if active_mode == "vlm":
+            res = self.ground_target_vlm(img_rgb, target_desc)
+        elif active_mode == "hybrid":
+            res = self.ground_target_vlm(img_rgb, target_desc)
+            if res is None:
+                print(f"[Perception Hybrid] VLM grounding missed '{target_desc}'. Falling back to HSV...")
+                res_hsv = self.detect_color_centroid(img_rgb, target_desc)
+                if res_hsv is not None:
+                    u, v, yaw = res_hsv
+                    world_x, world_y = self.pixel_to_table_coords(u, v)
+                    res = (float(world_x), float(world_y), float(yaw))
+        else:  # default 'hsv'
+            res_hsv = self.detect_color_centroid(img_rgb, target_desc)
+            if res_hsv is not None:
+                u, v, yaw = res_hsv
+                world_x, world_y = self.pixel_to_table_coords(u, v)
+                res = (float(world_x), float(world_y), float(yaw))
+
         if res is not None:
-            u, v, yaw = res
-            world_x, world_y = self.pixel_to_table_coords(u, v)
-            return float(world_x), float(world_y), float(yaw)
-        return None
+            self.target_cache[target_key] = res
+        return res
 
 
 class SO101PrimitiveController:
@@ -338,17 +582,23 @@ class SO101PrimitiveController:
         self.park()
 
         if target_xy is None:
-            top_arr = self.env.sim.render(camera_name="birdview", height=512, width=512)[::-1, :, :]
-            loc = self.vision.locate_target(top_arr, target_color)
-            if loc is None:
-                return {
-                    "success": False,
-                    "primitive": "APPROACH_PRE_GRASP",
-                    "error": f"Target '{target_color}' not detected in overhead view",
-                }
-            target_xy = (loc[0], loc[1])
-            if target_yaw is None:
-                target_yaw = loc[2]
+            # Re-use cached grounding if already acquired for the same target
+            if self.cached_target_xy is not None and getattr(self, "cached_target_color", None) == target_color:
+                target_xy = self.cached_target_xy
+                if target_yaw is None:
+                    target_yaw = self.cached_target_yaw
+            else:
+                top_arr = self.env.sim.render(camera_name="birdview", height=512, width=512)[::-1, :, :]
+                loc = self.vision.locate_target(top_arr, target_color)
+                if loc is None:
+                    return {
+                        "success": False,
+                        "primitive": "APPROACH_PRE_GRASP",
+                        "error": f"Target '{target_color}' not detected in overhead view",
+                    }
+                target_xy = (loc[0], loc[1])
+                if target_yaw is None:
+                    target_yaw = loc[2]
 
         if target_yaw is None:
             target_yaw = 0.0
@@ -362,6 +612,7 @@ class SO101PrimitiveController:
         else:
             grasp_z = self.ELEVATION_GRASP_CUBE
 
+        self.cached_target_color = target_color
         self.cached_target_xy = target_xy
         self.cached_target_yaw = target_yaw
         self.cached_grasp_z = grasp_z
