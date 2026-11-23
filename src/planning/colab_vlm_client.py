@@ -23,7 +23,7 @@ from PIL import Image
 
 
 class ColabVLMClient:
-    def __init__(self, endpoint_url: Optional[str] = None, timeout: float = 35.0):
+    def __init__(self, endpoint_url: Optional[str] = None, timeout: float = 60.0):
         self.endpoint_url = (endpoint_url or os.environ.get("COLAB_VLM_URL") or "").rstrip("/")
         self.timeout = timeout
 

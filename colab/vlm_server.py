@@ -33,11 +33,11 @@ from PIL import Image
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 import uvicorn
-from transformers import Qwen2_5_VLForConditionalGeneration, AutoProcessor
+from transformers import AutoProcessor, AutoModelForImageTextToText
 from qwen_vl_utils import process_vision_info
 
 # Initialize FastAPI
-app = FastAPI(title="SO-101 VLA Qwen2.5-VL Server", version="1.0.0")
+app = FastAPI(title="SO-101 VLA Qwen3-VL-8B Server", version="1.0.0")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -47,7 +47,7 @@ app.add_middleware(
 )
 
 # Global model state
-MODEL_ID = os.environ.get("VLM_MODEL_ID", "Qwen/Qwen2.5-VL-7B-Instruct")
+MODEL_ID = os.environ.get("VLM_MODEL_ID", "Qwen/Qwen3-VL-8B-Instruct")
 model = None
 processor = None
 device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -68,12 +68,22 @@ def load_model():
     )
     
     # Load model in bfloat16 for optimal L4 Tensor Core utilization
-    model = Qwen2_5_VLForConditionalGeneration.from_pretrained(
-        MODEL_ID,
-        torch_dtype=torch.bfloat16 if device == "cuda" else torch.float32,
-        device_map="auto" if device == "cuda" else None,
-        low_cpu_mem_usage=True,
-    )
+    try:
+        model = AutoModelForImageTextToText.from_pretrained(
+            MODEL_ID,
+            torch_dtype=torch.bfloat16 if device == "cuda" else torch.float32,
+            device_map="auto" if device == "cuda" else None,
+            low_cpu_mem_usage=True,
+        )
+    except Exception as e:
+        print(f"[VLM Server] AutoModelForImageTextToText fallback ({e}), attempting AutoModelForCausalLM...")
+        from transformers import AutoModelForCausalLM
+        model = AutoModelForCausalLM.from_pretrained(
+            MODEL_ID,
+            torch_dtype=torch.bfloat16 if device == "cuda" else torch.float32,
+            device_map="auto" if device == "cuda" else None,
+            low_cpu_mem_usage=True,
+        )
     
     elapsed = time.time() - t0
     allocated_gb = torch.cuda.memory_allocated() / (1024**3) if torch.cuda.is_available() else 0.0
@@ -258,11 +268,12 @@ def plan_system2(req: PlanRequest):
         f"```json\n"
         f"{{\n"
         f"  \"reasoning\": \"Chain-of-thought analysis of clearances and task stage\",\n"
+        f"  \"current_stage\": \"INITIAL | APPROACHING | DESCENDING | GRASPING | LIFTING | COMPLETED\",\n"
+        f"  \"next_subgoal_intent\": \"APPROACH_PRE_GRASP | DESCEND_TO_OBJECT | GRASP_OBJECT | LIFT_OBJECT | HOLD_STABLE | RECOVERY_REOPEN\",\n"
+        f"  \"is_task_complete\": false,\n"
         f"  \"eef_elevation_z\": 0.960,\n"
         f"  \"gripper_aperture\": 1.745,\n"
         f"  \"planar_error_mm\": 1.8,\n"
-        f"  \"manipulation_stage\": \"APPROACHING | DESCENDING | GRASPING | LIFTING | HOLDING\",\n"
-        f"  \"proposed_subgoal\": \"APPROACH_PRE_GRASP | DESCEND_TO_OBJECT | GRASP_OBJECT | LIFT_OBJECT | HOLD_STABLE | RECOVERY_REOPEN\",\n"
         f"  \"serialized_record\": \"=== ROBOT & SCENE PERCEPTION RECORD ===\\n...\"\n"
         f"}}\n"
         f"```"
@@ -319,6 +330,16 @@ def plan_system2(req: PlanRequest):
                 plan_data = json.loads(brace_match.group(1))
             except Exception:
                 pass
+
+    if plan_data:
+        if "next_subgoal_intent" not in plan_data and "proposed_subgoal" in plan_data:
+            plan_data["next_subgoal_intent"] = plan_data["proposed_subgoal"]
+        if "proposed_subgoal" not in plan_data and "next_subgoal_intent" in plan_data:
+            plan_data["proposed_subgoal"] = plan_data["next_subgoal_intent"]
+        if "current_stage" not in plan_data and "manipulation_stage" in plan_data:
+            plan_data["current_stage"] = plan_data["manipulation_stage"]
+        if "is_task_complete" not in plan_data:
+            plan_data["is_task_complete"] = False
 
     return {
         "success": True if plan_data else False,
