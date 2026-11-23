@@ -1,6 +1,6 @@
 # Discriminative Decision Layer for Efficient Vision-Language-Action Control of 6-DOF Robot Arms
 
-**CSCI 5551: Advanced Computer Simulation — University of Minnesota (Fall 2026)**  
+**CSCI 5551: Intelligent Robotic Systems — University of Minnesota (Fall 2026)**  
 **Authors:** Yashwardhan Panchal & Shubham Panchal  
 
 ---
@@ -183,5 +183,5 @@ python evaluate_vlm_planner.py --backend local_qwen --views dual
 ---
 
 ## 👥 Contributors
-- **Yashwardhan Panchal** (`panch121@umn.edu`)
-- **Shubham Panchal** (`panch123@umn.edu`)
+- **Yashwardhan Panchal** (`panch068@umn.edu`)
+- **Shubham Panchal** (`panch062@umn.edu`)

@@ -30,10 +30,10 @@ dist/
 *.safetensors
 *.ckpt
 *.onnx
-models/
-checkpoints/
-weights/
-hf_cache/
+/models/
+/checkpoints/
+/weights/
+/hf_cache/
 
 # ==========================================
 # Interactive Teleop Captures & Logs
@@ -65,6 +65,16 @@ src/data/test_scenes/improved_cot_benchmark_results.json
 Thumbs.db
 
 # ==========================================
+# Environment Variables & Secrets
+# ==========================================
+.env
+*.env
+!.env.example
+
+# ==========================================
 # Course Reports & Large Documents
 # ==========================================
-CSCI_5551_Initial_Report.pdf
+CSCI_5551_Interim_Report_1.pdf
+CSCI_5551_Interim_Report_2.pdf
+Interim_Report_1.tex
+Interim_Report_2.tex
