@@ -20,9 +20,9 @@ from scipy.optimize import minimize
 import mujoco
 
 try:
-    from config import SO101Config, CONFIG
+    from config import SO101Config, CONFIG, in_perception_workspace
 except ImportError:
-    from src.config import SO101Config, CONFIG
+    from src.config import SO101Config, CONFIG, in_perception_workspace
 
 
 class OverheadVisualGrounding:
@@ -71,8 +71,8 @@ class OverheadVisualGrounding:
         """
         Extracts 2D pixel centroid (u, v) and object orientation angle (yaw_rad)
         using HSV color segmentation and oriented bounding box analysis.
-        Filters out arm links, base mounts, and floor/wall textures by enforcing
-        workspace bounds (-0.32m <= X <= -0.16m, -0.18m <= Y <= 0.18m) and contour area limits.
+        Filters out arm links, base mounts, and floor/wall textures by enforcing the
+        perception sector around the base (config.in_perception_workspace) and contour area limits.
         """
         hsv = cv2.cvtColor(img_rgb, cv2.COLOR_RGB2HSV)
         color = color_name.lower().strip()
@@ -107,8 +107,8 @@ class OverheadVisualGrounding:
                     u = float(M["m10"] / M["m00"])
                     v = float(M["m01"] / M["m00"])
                     world_x, world_y = self.pixel_to_table_coords(u, v)
-                    # Enforce strict tabletop reachable workspace (rejects robot base at X=-0.44m)
-                    if -0.35 <= world_x <= -0.05 and -0.22 <= world_y <= 0.22:
+                    # Reachable tabletop sector only (rejects the robot base, r < 0.14 m from it)
+                    if in_perception_workspace(world_x, world_y):
                         rect = cv2.minAreaRect(cnt)
                         pts = cv2.boxPoints(rect)
                         d01 = float(np.linalg.norm(pts[0] - pts[1]))
@@ -202,7 +202,7 @@ class OverheadVisualGrounding:
                                 v_pred = ((ymin + ymax) / 2000.0) * self.img_height
                             world_x, world_y = self.pixel_to_table_coords(u_pred, v_pred)
                             yaw_rad = float(np.radians(yaw_deg))
-                            if -0.35 <= world_x <= -0.05 and -0.22 <= world_y <= 0.22:
+                            if in_perception_workspace(world_x, world_y):
                                 print(f"[Colab Qwen2.5-VL Grounding] Success: '{target_desc}' at pixel ({u_pred:.1f}, {v_pred:.1f}) -> World X={world_x:.4f}m, Y={world_y:.4f}m, Yaw={yaw_deg:+.1f}° ({res.get('inference_time_ms', 0)}ms)")
                                 return float(world_x), float(world_y), yaw_rad
                             else:
@@ -324,7 +324,7 @@ Return ONLY valid JSON:
         yaw_rad = float(np.radians(yaw_deg))
 
         # Enforce strict tabletop reachable workspace bounds
-        if -0.35 <= world_x <= -0.05 and -0.22 <= world_y <= 0.22:
+        if in_perception_workspace(world_x, world_y):
             print(f"[VLM Grounding] Success: '{target_desc}' at pixel ({u_pred:.1f}, {v_pred:.1f}) -> World X={world_x:.4f}m, Y={world_y:.4f}m, Yaw={yaw_deg:+.1f}°")
             return float(world_x), float(world_y), float(yaw_rad)
         else:
@@ -388,13 +388,15 @@ class SO101PrimitiveController:
     # Key elevation thresholds (in meters)
     ELEVATION_HOVER = CONFIG.ELEVATION_HOVER           # Pre-grasp alignment height (14cm above table)
     ELEVATION_GRASP_CUBE = CONFIG.ELEVATION_GRASP_CUBE # Table grasp height for 4cm cubes
-    ELEVATION_GRASP_PEN = CONFIG.ELEVATION_GRASP_PEN   # Table grasp height for 1.4cm slender pen
-    ELEVATION_GRASP_CAN = CONFIG.ELEVATION_GRASP_CAN   # Table grasp height for 7cm soda can
+    ELEVATION_GRASP_PEN = CONFIG.ELEVATION_GRASP_PEN   # Table grasp height for the 19 mm pen
+    ELEVATION_GRASP_CAN = CONFIG.ELEVATION_GRASP_CAN   # Table grasp height for the 76 mm soda can
     ELEVATION_GRASP = CONFIG.ELEVATION_GRASP_DEFAULT   # Default grasp height alias
     ELEVATION_LIFTED = CONFIG.ELEVATION_LIFTED         # Successful lift height
 
-    # Safe park pose (high clearance, out of overhead camera view)
-    Q_PARK = np.array([0.80, -0.30, 0.80, -0.30, 0.0])
+    # Safe park pose: same fold as before, panned past the reach sector (|bearing| <= 55 deg) so the arm
+    # lies over the base, off the table, and never occludes or adds yellow to the overhead view.
+    # The old pan of 0.80 rad parked the arm over the table at bearing ~ -46 deg (log.md Challenge 47).
+    Q_PARK = np.array([1.85, -0.30, 0.80, -0.30, 0.0])
 
     def __init__(self, env, visual_grounding: Optional[OverheadVisualGrounding] = None):
         self.env = env
@@ -447,9 +449,9 @@ class SO101PrimitiveController:
 
     def is_holding(self) -> bool:
         """
-        True if the jaws are closed on an object. Uses servo load, not angle: a 1.4 cm pen lets the jaws
-        reach -0.170 rad vs -0.175 rad when empty, too close to separate, but a blocked jaw stays near the
-        force limit (pen ~2.2, cube/can 3.35 N*m) while an empty one settles at ~0.02 N*m.
+        True if the jaws are closed on an object. Uses servo load, not angle: the pen lets the jaws
+        reach -0.173 rad vs -0.175 rad when empty, too close to separate, but a blocked jaw keeps a load
+        (pen ~0.9-1.1, cube/can 3.35 N*m) while an empty one settles at ~0.015 N*m.
         """
         return (abs(self.get_gripper_load()) >= CONFIG.GRIPPER_HOLD_LOAD_MIN
                 and self.get_gripper_qpos() < CONFIG.GRIPPER_OPEN_THRESHOLD)
@@ -619,7 +621,7 @@ class SO101PrimitiveController:
 
         # Enforce physical workspace bounds
         target_xyz[0] = float(np.clip(target_xyz[0], -0.45, -0.18))
-        target_xyz[1] = float(np.clip(target_xyz[1], -0.20, 0.20))
+        target_xyz[1] = float(np.clip(target_xyz[1], -0.27, 0.27))  # covers the 55 deg reach sector (config.py)
         target_xyz[2] = float(np.clip(target_xyz[2], self.ELEVATION_GRASP_PEN, 1.05))
 
         curr_q = self.env.sim.data.qpos[self.arm_joints].copy()

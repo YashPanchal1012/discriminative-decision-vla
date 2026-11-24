@@ -1,22 +1,34 @@
 import numpy as np
 from robosuite.environments.manipulation.lift import Lift
-from robosuite.models.objects import BoxObject, CylinderObject
+from robosuite.models.objects import BoxObject
 from robosuite.models.tasks import ManipulationTask
-from robosuite.utils.placement_samplers import UniformRandomSampler
+
+try:
+    from config import CONFIG
+except ImportError:
+    from src.config import CONFIG
+try:
+    from environments.objects import PenObject, SodaCanObject, SpacedSectorSampler
+except ImportError:
+    from src.environments.objects import PenObject, SodaCanObject, SpacedSectorSampler
+
+CUBE_HALF = 0.02
+
 
 class MultiObjectLift(Lift):
     """
     Lift environment with 5 distinct tabletop objects:
     - 3 color-coded 4cm cubes (Red, Green, Blue)
-    - 1 slender Yellow Pen (10cm length, 1.4cm width, arbitrary horizontal rotation)
-    - 1 Soda Can (Cylinder, 7cm height, 3cm diameter)
-    
-    Spawn boundaries shifted forward to X in [-0.27, -0.19] (25cm - 33cm forward from
-    the robot base at X = -0.52m), placing objects in the open, unobstructed workspace.
+    - 1 pen: YCB dry-erase marker scan with its original texture, 121 mm long, 19 mm diameter, random yaw
+    - 1 soda can: robosuite can mesh with its original red label, 76 mm tall, 34 mm diameter
+
+    Objects spawn in a polar sector around the robot base (config REACH_*) where the IK keeps the
+    overhand grasp pitch, with at least SPAWN_MIN_GAP_M edge-to-edge between any two objects and
+    STAND_CLEARANCE_M between any object and the robot stand.
     """
 
     def __init__(self, placement_seed=None, **kwargs):
-        # robosuite's UniformRandomSampler defaults to an unseeded np.random.default_rng(), so
+        # robosuite samplers default to an unseeded np.random.default_rng(), so
         # np.random.seed() does NOT make scenes reproducible. Pass placement_seed for repeatable layouts.
         self._placement_rng = np.random.default_rng(placement_seed)
         if "horizon" not in kwargs:
@@ -29,53 +41,49 @@ class MultiObjectLift(Lift):
         # 1. Define 3 colored 4cm cubes
         self.red_cube = BoxObject(
             name="red_cube",
-            size=[0.02, 0.02, 0.02],
+            size=[CUBE_HALF, CUBE_HALF, CUBE_HALF],
             rgba=[1.0, 0.05, 0.05, 1.0],
         )
         self.green_cube = BoxObject(
             name="green_cube",
-            size=[0.02, 0.02, 0.02],
+            size=[CUBE_HALF, CUBE_HALF, CUBE_HALF],
             rgba=[0.05, 0.95, 0.1, 1.0],
         )
         self.blue_cube = BoxObject(
             name="blue_cube",
-            size=[0.02, 0.02, 0.02],
+            size=[CUBE_HALF, CUBE_HALF, CUBE_HALF],
             rgba=[0.1, 0.4, 1.0, 1.0],
         )
-        # 2. Slender Yellow Pen (length 7cm, width 1.4cm, height 1.4cm, aspect ratio = 5.0)
-        self.yellow_pen = BoxObject(
-            name="yellow_pen",
-            size=[0.007, 0.035, 0.007],
-            rgba=[1.0, 0.85, 0.0, 1.0],
-        )
-        # 3. Cyan Soda Can (height 7cm, diameter 3cm)
-        self.soda_can = CylinderObject(
-            name="soda_can",
-            size=[0.015, 0.035],
-            rgba=[0.0, 0.8, 0.9, 1.0],
-        )
+        # 2. Pen (YCB marker mesh) and soda can (robosuite can mesh), original textures; see environments/objects.py
+        self.yellow_pen = PenObject(name="yellow_pen")
+        self.soda_can = SodaCanObject(name="soda_can")
 
         self.objects = [self.red_cube, self.green_cube, self.blue_cube, self.yellow_pen, self.soda_can]
         self.cube = self.red_cube  # Keeps base Lift class reference happy
 
-        # 4. Place objects at distinct locations across the table
-        # Robot base is at X = -0.52m. Table center is X ~ -0.10m, Y ~ 0.0m, Z ~ 0.82m
-        # x_range [-0.28, -0.21], y_range [-0.12, 0.12] guarantees optimal forward reach (24cm to 31cm)
-        # with zero kinematic singularity, sub-millimeter IK accuracy, and 100% collision-free placement.
-        self.placement_initializer = UniformRandomSampler(
+        # 3. Spaced placement in the reach sector. Footprints are capsules: cubes use their corner radius
+        #    since they spawn at random yaw; the pen is a segment along its long axis.
+        cube_fp = (0.0, float(np.hypot(CUBE_HALF, CUBE_HALF)))
+        footprints = {
+            "red_cube": cube_fp, "green_cube": cube_fp, "blue_cube": cube_fp,
+            "yellow_pen": PenObject.FOOTPRINT, "soda_can": SodaCanObject.FOOTPRINT,
+        }
+        self.placement_initializer = SpacedSectorSampler(
             name="ObjectSampler",
             mujoco_objects=self.objects,
-            x_range=[-0.28, -0.21],
-            y_range=[-0.12, 0.12],
-            rotation=(-np.pi, np.pi),
-            ensure_object_boundary_in_range=False,
-            ensure_valid_placement=True,
+            footprints=footprints,
+            base_xy=CONFIG.ROBOT_BASE_XY,
+            radius_range=CONFIG.REACH_RADIUS_M,
+            bearing_max_deg=CONFIG.REACH_BEARING_MAX_DEG,
+            min_x=CONFIG.TABLE_NEAR_EDGE_X,
+            min_gap=CONFIG.SPAWN_MIN_GAP_M,
+            stand=(CONFIG.STAND_RADIUS_M, CONFIG.STAND_TAB_RADIUS_M, CONFIG.STAND_TAB_HALF_DEG, CONFIG.STAND_CLEARANCE_M),
             reference_pos=self.table_offset,
-            z_offset=0.01,
+            z_offset=0.002,
             rng=self._placement_rng,
         )
 
-        # 5. Register all objects into the MuJoCo task
+        # 4. Register all objects into the MuJoCo task
         self.model = ManipulationTask(
             mujoco_arena=self.model.mujoco_arena,
             mujoco_robots=[robot.robot_model for robot in self.robots],
@@ -114,7 +122,7 @@ class MultiObjectLift(Lift):
         # Extract horizontal yaw angle for slender objects
         mat = env.sim.data.body_xmat[body_id].reshape(3, 3)
         if target_name == "yellow_pen":
-            # For box size [0.007, 0.05, 0.007], local Y (column 1) is long axis
+            # The pen mesh's long axis is local +Y (column 1)
             long_axis = mat[:, 1]
             target_yaw = float(np.arctan2(long_axis[1], long_axis[0]))
         else:

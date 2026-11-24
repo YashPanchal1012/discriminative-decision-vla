@@ -40,6 +40,10 @@ discriminative-decision-vla/
     │       └── scene_*_top.png         # Overhead Birdview snapshots
     ├── controllers/
     │   └── primitive_controller.py     # 6 Action primitives + overhead visual grounding
+    ├── environments/
+    │   ├── multi_object_lift.py        # 5-object tabletop scene
+    │   ├── objects.py                  # Pen and soda can mesh objects, spaced placement sampler
+    │   └── assets/                     # Pen and soda can MJCF, meshes, and label texture
     ├── teleop/
     │   └── interactive_keyboard.py     # Conflict-free Numpad teleoperation driver
     └── planning/
@@ -207,6 +211,12 @@ python evaluate_vlm_planner.py --backend local_qwen --views dual
 - [x] **Milestone 1:** Robosuite integration of the SO-101 6-DOF arm; conflict-free Numpad teleoperation.
 - [x] **Milestone 2:** High-level semantic planning with local 4-bit `Qwen3-VL-8B-Instruct`; multi-camera perception pipeline; benchmark suite achieving 83.3% accuracy.
 - [ ] **Milestone 3:** Low-level discriminative decision model (Laya) integration; sub-goal to action primitive mapping; end-to-end autonomous closed-loop evaluation.
+
+---
+
+## Object Assets
+
+The pen uses the YCB Object and Model Set scan of the large marker, `040_large_marker`, licensed under CC BY 4.0 by the YCB Benchmarks project. I recentered and lightly smoothed the mesh and kept its original texture. Its collision shape is a hexagonal prism instead of the round scan, so it does not roll out of the jaws. The soda can uses the can mesh and label from robosuite's PickPlace task, under robosuite's MIT license. I scaled it down to 34 mm by 76 mm so it fits the SO-101 jaws.
 
 ---
 

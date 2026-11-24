@@ -630,7 +630,8 @@ This project implements a **Hierarchical System 1 / System 2 Architecture**:
   | Offset + pitch 1.70 + z 0.877 | 11/24 | 8/8 | 1/8 |
   | + pre-shape, noslip, z 0.874, pen z 0.874 (final) | **21/24** | **7/8** | **7/8** |
   Sweeps that failed and are recorded for completeness: grasp height alone (0/20), gripper `kp`/force-limit alone (1/24), pitch 1.75–1.82 (not better on fresh scenes), lowering `impratio` to 10 (2/16; robosuite `base.xml` already sets elliptic cones with `impratio=20`).
-- **Open**: full pick-and-place succeeded in 1/8 random scenes. Failures were 3 descents blocked by ~2.5 cm (pre-shaped jaw or neighbour contact), 2 objects lost during TRANSPORT/LOWER, 1 placement 40 mm off after RELEASE, and 1 pen miss. The next pass should cover contact-triggered lowering (stop on load/height change instead of a fixed release height), slower transport, obstacle-aware choice of grasp orientation (a cube has two valid jaw axes), and release without disturbing the object.
+- *Final environment check* after restoring textures and adding the stand keep-out, 100 seeds, no perception: closest pair of objects 50.0 mm, closest object to the real stand outline 30.8 mm, objects at r = 0.208 to 0.310 m, nothing tipped or fell.
+- **Open**: With original textures, the HSV masks no longer find the pen or can, and the red can can match the red cube's mask, so the pen and can now need VLM grounding. The object is still named `yellow_pen` in code and in the VLM planning prompt, which should become `pen`. Both are deferred until grounding is revisited. full pick-and-place succeeded in 1/8 random scenes. Failures were 3 descents blocked by ~2.5 cm (pre-shaped jaw or neighbour contact), 2 objects lost during TRANSPORT/LOWER, 1 placement 40 mm off after RELEASE, and 1 pen miss. The next pass should cover contact-triggered lowering (stop on load/height change instead of a fixed release height), slower transport, obstacle-aware choice of grasp orientation (a cube has two valid jaw axes), and release without disturbing the object.
 
 ---
 
@@ -642,14 +643,48 @@ This project implements a **Hierarchical System 1 / System 2 Architecture**:
 
 ---
 
+### Challenge 47: Crowded Spawns, Placeholder Pen and Can, and a Pen That Rolls
+- **Problem**: Before fine-tuning Laya, the scene had two issues. Objects spawned so close together that the arm often bumped a neighbour while picking, and the pen and can were a yellow box and a cyan cylinder instead of real objects.
+- **Root Causes**:
+  1. *Overlap-only spacing*: robosuite's `UniformRandomSampler` only rejects footprints that overlap, so two cubes could spawn about 1 mm apart. The 7 cm by 24 cm spawn box made this common. Ch. 45 already listed neighbour contact among the blocked descents.
+  2. *Box-shaped region vs. a fan-shaped reach*: an IK sweep over a polar grid around the base showed position error stays under 4 mm out to r = 0.36 m, but the overhand pitch of 1.70 rad only holds within about 10 degrees out to r = 0.30 m. At wide bearings the pitch is exact up to r = 0.26 m. The old box reached r = 0.33 m at its far corners while leaving the easy side regions unused.
+  3. *Park pose over the table*: `Q_PARK` panned 0.80 rad, so the parked arm lay over the table at a bearing of about −46 degrees. The old box mostly avoided that area, but a wider region put objects under the arm, hiding them from the overhead camera and adding yellow pixels next to the pen.
+  4. *Round pen rolls out of a swing jaw*: with a real round 19 mm marker mesh, the jaw contacts sit about 1 mm above the pen's axis. Closing pushes the pen down and sideways, and it rolled 31 mm out of the jaws within 4 control steps. The old 14 mm square box could not roll.
+  5. *Stand with no collision above the table*: a visual check showed the pen inside the robot stand. The `fixed_mount0_pedestal` visual mesh rises 66 mm above the table and reaches r = 0.161 m from the base, with a front tab to 0.198 m, but its collision geometry is a sphere entirely below the table. Objects could spawn inside it without any contact, so physics-based checks never flagged it. The 0.19 m minimum radius applied to object centers, not edges.
+- **Fix Applied**:
+  - *Spawn region*: new `SpacedSectorSampler` in `src/environments/objects.py`. Objects spawn uniformly by area in a sector around the base, r = 0.19 to 0.31 m and bearing within ±55 degrees, with X ≥ −0.36 so nothing lands near the table edge at X = −0.40. Footprints are capsules: cubes use their 28 mm corner radius since they spawn at random yaw, the can is a 17 mm circle, and the pen is a segment along its long axis. Any layout with two footprints closer than 50 mm edge to edge is resampled. The region is about 3.4 times larger than the old box.
+  - *One workspace definition*: `config.py` now holds the sector (`REACH_*`, `SPAWN_MIN_GAP_M`) and helpers `in_perception_workspace()` and `clamp_to_reach()`. These replace the hardcoded rectangle in the HSV, Colab and Gemini grounding filters, which would have rejected wide-angle objects, and the PLACE target clamp. Perception uses a looser sector that cuts off at the real table edge, X = −0.40. Cutting it at −0.36 rejected objects sitting right at the spawn limit after 2 to 3 mm of detection error.
+  - *Stand keep-out*: the sampler models the stand as a 0.165 m circle plus the front tab, widened by each object's angular half-width so cubes beside the tab are caught, and rejects any footprint closer than `STAND_CLEARANCE_M` = 25 mm.
+  - *Park pose*: `Q_PARK` pan changed from 0.80 to 1.85 rad, same fold. The parked arm now lies over the base, off the table.
+  - *Pen*: YCB `040_large_marker` scan, recentered with its long axis on +Y, lightly smoothed, with its original texture: a white dry-erase marker with a black cap and label. It is 121 mm long and 19 mm wide, about 15 g. Its collision geometry is a hexagonal prism 18.6 mm across the flats, like most real ballpoints, while the scan is visual only.
+  - *Can*: robosuite's PickPlace can mesh, scaled from 50 by 80 mm to 34 by 76 mm so it fits the 55 mm jaw, with its original red label. Density gives about 48 g, the same as the old cylinder.
+- **Results** (HSV perception, pick and lift only; measured while the pen was flat yellow and the can cyan, before the original textures were restored. Geometry and mass are unchanged, so the grasp physics carries over):
+  | | Old layout, 50 picks | New layout, 100 picks |
+  |---|---|---|
+  | Picks that moved a neighbour by more than 5 mm | 10/50, worst 66 mm | **0/100** |
+  | Cube lifts | 26/30 | 59/60 |
+  | Can lifts | 10/10 | 20/20 |
+  | Pen lifts | 7/10 square box | 9/20 round hull, **19/20** hex hull |
+  - Final run on the finished code, 20 new seeds by 5 objects: **99/100 lifts, 0/100 picks moved a neighbour**, pen 20/20.
+  - *Grasp detection*: the hex pen holds at a servo load of 0.90 to 1.08 N·m over 12 lifts, below the old `GRIPPER_HOLD_LOAD_MIN` of 1.0, so `is_holding()`, the progression guard and Laya's state record reported held pens as not held. The empty closed jaw reads 0.015 N·m, so the threshold is now 0.5 N·m.
+  - Scene check over 40 seeds: closest pair 50.0 mm, nothing tipped or fell, every object inside the sector. HSV found all 200 objects with median error 2 to 3 mm. One pen reading was 17 mm off, along its length.
+  - Before the park and edge fixes, the same check over 30 seeds missed 15 of 150 detections, 8 of them the pen.
+- **Open**: `compute_place_xy` still treats every object's longest half-length as its extent in all directions, so placing something "behind the pen" now aims 60 mm past its center even when the pen lies sideways. The target then gets clamped back into reach with a warning. Using the grounded pen yaw would fix this. Any Laya training data recorded before this change shows the old placeholder objects and layout, so it should be re-recorded.
+
+---
+
 ## 3. Summary of Created & Modified Files
 
 | File | Status | Description |
 |---|---|---|
-| [`src/controllers/primitive_controller.py`](file:///c:/MyFiles/UMN%20Notes/CSCI%205551/discriminative-decision-vla/src/controllers/primitive_controller.py) | **Modified** | Jaw-axis grasp offset, moving-jaw pre-shape, configurable IK pitch, load-based `is_holding()`, cube face-yaw estimation, grounding X-sign fix, TRANSPORT/LOWER/RELEASE skills. |
+| [`src/environments/objects.py`](file:///c:/MyFiles/UMN%20Notes/CSCI%205551/discriminative-decision-vla/src/environments/objects.py) | **Created** | `PenObject` and `SodaCanObject` mesh objects; `SpacedSectorSampler` with capsule footprints, a 50 mm minimum gap, and a robot-stand keep-out. |
+| [`src/environments/assets/`](file:///c:/MyFiles/UMN%20Notes/CSCI%205551/discriminative-decision-vla/src/environments/assets/) | **Created** | `pen.xml` with textured YCB marker visual and hex collision prism; `soda_can.xml` with slimmed robosuite can and original label; meshes and textures. |
+| [`src/environments/multi_object_lift.py`](file:///c:/MyFiles/UMN%20Notes/CSCI%205551/discriminative-decision-vla/src/environments/multi_object_lift.py) | **Modified** | Uses the mesh pen and can and the spaced sector sampler. |
+| [`src/config.py`](file:///c:/MyFiles/UMN%20Notes/CSCI%205551/discriminative-decision-vla/src/config.py) | **Modified** | Reach sector constants and `in_perception_workspace()` / `clamp_to_reach()` helpers; rectangle bounds removed. |
+| [`src/controllers/primitive_controller.py`](file:///c:/MyFiles/UMN%20Notes/CSCI%205551/discriminative-decision-vla/src/controllers/primitive_controller.py) | **Modified** | Ch. 47: sector-based detection filters, park pose moved off the table. Earlier: jaw-axis grasp offset, moving-jaw pre-shape, configurable IK pitch, load-based `is_holding()`, cube face-yaw estimation, grounding X-sign fix, TRANSPORT/LOWER/RELEASE skills. |
 | [`robosuite/robosuite/models/assets/base.xml`](file:///c:/MyFiles/UMN%20Notes/CSCI%205551/discriminative-decision-vla/robosuite/robosuite/models/assets/base.xml) | **Modified** | `noslip_iterations="5"` to stop soft-contact grasp creep. |
 | [`src/environments/multi_object_lift.py`](file:///c:/MyFiles/UMN%20Notes/CSCI%205551/discriminative-decision-vla/src/environments/multi_object_lift.py) | **Modified** | `placement_seed` for reproducible scenes. |
-| [`src/planning/task_plan.py`](file:///c:/MyFiles/UMN%20Notes/CSCI%205551/discriminative-decision-vla/src/planning/task_plan.py) | **Created** | Object catalog, skill validation, plan expansion, placement geometry, per-cycle Laya option generation, VLM task-planning prompt. |
+| [`src/planning/task_plan.py`](file:///c:/MyFiles/UMN%20Notes/CSCI%205551/discriminative-decision-vla/src/planning/task_plan.py) | **Created** | Object catalog, skill validation, plan expansion, placement geometry, per-cycle Laya option generation, VLM task-planning prompt. Ch. 47: pen and can extents updated, PLACE clamps into the reach sector. |
 | [`src/so101_interactive_planner.py`](file:///c:/MyFiles/UMN%20Notes/CSCI%205551/discriminative-decision-vla/src/so101_interactive_planner.py) | **Rewritten (session loop)** | Plan-driven loop: plan once, perceive → Laya → guard → execute per step, RECOVER/REPLAN handling; reset now clears target caches. |
 | [`colab/vlm_server.py`](file:///c:/MyFiles/UMN%20Notes/CSCI%205551/discriminative-decision-vla/colab/vlm_server.py) | **Modified** | `/plan` replaced by generic `/generate` (images + prompt → text). |
 | [`src/planning/state_record.py`](file:///c:/MyFiles/UMN%20Notes/CSCI%205551/discriminative-decision-vla/src/planning/state_record.py) | **Created** | Laya input record built from VLM perception + telemetry only (no VLM action hint); config-derived gripper labels and primitive criteria. |

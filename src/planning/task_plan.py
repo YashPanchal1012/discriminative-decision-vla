@@ -23,9 +23,9 @@ from typing import Dict, List, Optional, Tuple, Any
 import numpy as np
 
 try:
-    from config import CONFIG
+    from config import CONFIG, clamp_to_reach
 except ImportError:
-    from src.config import CONFIG
+    from src.config import CONFIG, clamp_to_reach
 
 
 # ------------------------------------------------------------------------------
@@ -36,8 +36,8 @@ OBJECT_CATALOG: Dict[str, Dict[str, Any]] = {
     "red_cube":   {"color": "red",    "display": "red cube",    "half_extent": 0.020, "grasp_z": CONFIG.ELEVATION_GRASP_CUBE},
     "green_cube": {"color": "green",  "display": "green cube",  "half_extent": 0.020, "grasp_z": CONFIG.ELEVATION_GRASP_CUBE},
     "blue_cube":  {"color": "blue",   "display": "blue cube",   "half_extent": 0.020, "grasp_z": CONFIG.ELEVATION_GRASP_CUBE},
-    "yellow_pen": {"color": "yellow", "display": "yellow pen",  "half_extent": 0.035, "grasp_z": CONFIG.ELEVATION_GRASP_PEN},
-    "soda_can":   {"color": "soda",   "display": "soda can",    "half_extent": 0.015, "grasp_z": CONFIG.ELEVATION_GRASP_CAN},
+    "yellow_pen": {"color": "yellow", "display": "yellow pen",  "half_extent": 0.0605, "grasp_z": CONFIG.ELEVATION_GRASP_PEN},  # 121 mm marker mesh
+    "soda_can":   {"color": "soda",   "display": "soda can",    "half_extent": 0.017, "grasp_z": CONFIG.ELEVATION_GRASP_CAN},   # 34 mm can mesh
 }
 
 ENV_OBJECTS: Dict[str, List[str]] = {
@@ -267,10 +267,7 @@ def compute_place_xy(
     dist = OBJECT_CATALOG[reference]["half_extent"] + OBJECT_CATALOG[obj]["half_extent"] + CONFIG.PLACE_GAP_M
     xy = ref_xy + direction * dist
 
-    clamped = np.array([
-        np.clip(xy[0], *CONFIG.PLACE_X_BOUNDS),
-        np.clip(xy[1], *CONFIG.PLACE_Y_BOUNDS),
-    ])
+    clamped = np.array(clamp_to_reach(float(xy[0]), float(xy[1])))
     if np.linalg.norm(clamped - xy) > 1e-6:
         warnings.append(
             f"placement point ({xy[0]:.3f}, {xy[1]:.3f}) is outside the reliable reach region; "
