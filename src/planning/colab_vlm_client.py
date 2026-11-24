@@ -1,13 +1,13 @@
 """
 src/planning/colab_vlm_client.py
 
-Client interface for connecting to the remote Qwen2.5-VL foundation model
-running on a Google Colab Pro NVIDIA L4 GPU instance.
+Client interface for connecting to the remote Qwen VLM
+served from a Google Colab GPU instance (colab/vlm_server.py).
 
 Exposes:
 - check_health(): validates remote VRAM allocation and readiness
 - ground(): zero-shot 2D visual grounding from overhead frames
-- plan(): System 2 multimodal reasoning over dual perspectives (overhead + side)
+- generate(): images + prompt -> text (scene perception and task planning)
 """
 
 import os
@@ -16,7 +16,7 @@ import json
 import time
 import base64
 import io
-from typing import Optional, Dict, Any, Tuple
+from typing import Optional, Dict, Any, List
 import requests
 import numpy as np
 from PIL import Image
@@ -66,7 +66,7 @@ class ColabVLMClient:
 
     def ground(self, image: Any, target_description: str) -> Optional[Dict[str, Any]]:
         """
-        Queries Colab Qwen2.5-VL to ground target object in 2D image coordinates.
+        Queries the Colab VLM to ground target object in 2D image coordinates.
         Returns dict with keys: 'box_2d_1000', 'confidence', 'orientation_yaw_deg', 'inference_time_ms'.
         """
         if not self.endpoint_url:
@@ -90,37 +90,33 @@ class ColabVLMClient:
             print(f"[ColabVLMClient] Failed to query Colab grounding: {e}")
             return None
 
-    def plan(
+    def generate(
         self,
-        overhead_image: Any,
-        side_image: Any,
-        task_instruction: str,
-        telemetry: Optional[Dict[str, Any]] = None,
+        images: List[Any],
+        prompt: str,
+        image_labels: Optional[List[str]] = None,
+        max_new_tokens: int = 768,
+        temperature: float = 0.0,
     ) -> Optional[Dict[str, Any]]:
         """
-        Queries Colab Qwen2.5-VL for System 2 multimodal reasoning over dual camera streams.
-        Returns dict with reasoning, eef_elevation, aperture, planar_error, stage, and serialized_record.
+        Generic multimodal generation on the Colab VLM (POST /generate).
+        Returns {"success", "text", "inference_time_ms"} or None on transport failure.
         """
         if not self.endpoint_url:
             return None
-        b64_top = self._encode_image(overhead_image)
-        b64_side = self._encode_image(side_image)
         payload = {
-            "overhead_image_base64": b64_top,
-            "side_image_base64": b64_side,
-            "task_instruction": task_instruction,
-            "telemetry": telemetry or {},
+            "images_base64": [self._encode_image(im) for im in images],
+            "prompt": prompt,
+            "image_labels": image_labels or [],
+            "max_new_tokens": max_new_tokens,
+            "temperature": temperature,
         }
         try:
-            resp = requests.post(
-                f"{self.endpoint_url}/plan",
-                json=payload,
-                timeout=self.timeout,
-            )
+            resp = requests.post(f"{self.endpoint_url}/generate", json=payload, timeout=self.timeout)
             if resp.status_code == 200:
                 return resp.json()
-            print(f"[ColabVLMClient] Planning error {resp.status_code}: {resp.text[:200]}")
+            print(f"[ColabVLMClient] Generate error {resp.status_code}: {resp.text[:200]}")
             return None
         except Exception as e:
-            print(f"[ColabVLMClient] Failed to query Colab planning: {e}")
+            print(f"[ColabVLMClient] Failed to query Colab generate: {e}")
             return None

@@ -21,7 +21,7 @@
       <geom type="mesh" pos="0.0077 0.0001 -0.0234" quat="0.707107 -0.707107 1.66015e-15 6.45094e-15" mesh="sts3215_03a_v1" material="gripper_black" contype="0" conaffinity="0" group="1"/>
       <geom type="mesh" pos="0.0077 0.0001 -0.0234" quat="0.707107 -0.707107 1.66015e-15 6.45094e-15" mesh="sts3215_03a_v1" group="0"/>
       <geom type="mesh" pos="8.32667e-17 -0.000218214 0.000949706" quat="0 1 0 0" mesh="wrist_roll_follower_so101_v1" material="gripper_yellow" contype="0" conaffinity="0" group="1"/>
-      <geom type="mesh" pos="8.32667e-17 -0.000218214 0.000949706" quat="0 1 0 0" mesh="wrist_roll_follower_so101_v1" group="0" friction="2 0.05 0.0001" solref="0.01 0.5"/>
+      <geom type="mesh" pos="8.32667e-17 -0.000218214 0.000949706" quat="0 1 0 0" mesh="wrist_roll_follower_so101_v1" group="0" friction="2.5 0.1 0.001" solref="0.01 1.0"/>
 
       <!-- End-Effector / Grip Site (Aligned exactly with physical jaw midpoint) -->
       <body name="eef" pos="0.0164 0.0001 -0.0309" quat="1 0 0 0">
@@ -49,13 +49,13 @@
         <joint axis="0 0 1" name="gripper" type="hinge" limited="true" range="-0.17453 1.74533" damping="0.6" frictionloss="0.052" armature="0.028"/>
         <inertial pos="-0.00157495 -0.0300244 0.0192755" mass="0.012" fullinertia="6.61427e-06 1.89032e-06 5.28738e-06 -3.19807e-07 -5.90717e-09 -1.09945e-07"/>
         <geom type="mesh" pos="0 0 0.0189" quat="1 0 0 0" mesh="moving_jaw_so101_v1" material="gripper_yellow" contype="0" conaffinity="0" group="1"/>
-        <geom type="mesh" pos="0 0 0.0189" quat="1 0 0 0" mesh="moving_jaw_so101_v1" group="0" friction="2 0.05 0.0001" solref="0.01 0.5"/>
+        <geom type="mesh" pos="0 0 0.0189" quat="1 0 0 0" mesh="moving_jaw_so101_v1" group="0" friction="2.5 0.1 0.001" solref="0.01 1.0"/>
       </body>
     </body>
   </worldbody>
 
   <actuator>
-    <position ctrllimited="true" ctrlrange="-0.17453 1.74533" joint="gripper" kp="500" name="gripper_actuator" forcelimited="true" forcerange="-3.35 3.35"/>
+    <position ctrllimited="true" ctrlrange="-0.17453 1.74533" joint="gripper" kp="800" name="gripper_actuator" forcelimited="true" forcerange="-3.35 3.35"/>
   </actuator>
 
   <sensor>

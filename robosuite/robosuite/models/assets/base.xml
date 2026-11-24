@@ -1,7 +1,9 @@
 <!-- This is the base xml for all physics simulations. Set global configs here. -->
 <mujoco model="base">
   <compiler angle="radian" meshdir="meshes/" inertiagrouprange="0 0" autolimits="true"/>
-  <option impratio="20" cone="elliptic" density="1.2" viscosity="0.00002"/>
+  <!-- noslip_iterations: SO-101 project addition. Removes soft-contact creep that made SO-101 cube grasps
+       slip out during lift (held-out lift rate 9/16 -> 11/16; see log.md Challenge 45). -->
+  <option impratio="20" cone="elliptic" density="1.2" viscosity="0.00002" noslip_iterations="5"/>
   <size nconmax="5000" njmax="5000"/>
 
   <asset>

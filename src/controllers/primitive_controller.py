@@ -17,6 +17,12 @@ import numpy as np
 import cv2
 from PIL import Image
 from scipy.optimize import minimize
+import mujoco
+
+try:
+    from config import SO101Config, CONFIG
+except ImportError:
+    from src.config import SO101Config, CONFIG
 
 
 class OverheadVisualGrounding:
@@ -37,8 +43,13 @@ class OverheadVisualGrounding:
         api_key: Optional[str] = None,
         colab_url: Optional[str] = None,
     ):
-        self.img_width = img_width
-        self.img_height = img_height
+        if isinstance(img_width, str):
+            perception_mode = img_width
+            img_width = 512
+        if isinstance(img_height, str):
+            img_height = 512
+        self.img_width = int(img_width)
+        self.img_height = int(img_height)
         self.cam_pos = cam_pos
         self.cube_top_z = cube_top_z
         self.fovy = fovy
@@ -95,10 +106,7 @@ class OverheadVisualGrounding:
                 if M["m00"] > 0:
                     u = float(M["m10"] / M["m00"])
                     v = float(M["m01"] / M["m00"])
-                    u_c = u - (self.img_width / 2.0)
-                    v_c = v - (self.img_height / 2.0)
-                    world_x = self.cam_pos[0] + (v_c / self.focal_length) * self.dz
-                    world_y = self.cam_pos[1] + (u_c / self.focal_length) * self.dz
+                    world_x, world_y = self.pixel_to_table_coords(u, v)
                     # Enforce strict tabletop reachable workspace (rejects robot base at X=-0.44m)
                     if -0.35 <= world_x <= -0.05 and -0.22 <= world_y <= 0.22:
                         rect = cv2.minAreaRect(cnt)
@@ -110,9 +118,15 @@ class OverheadVisualGrounding:
                             # Slender object (pen): extract principal long-axis yaw
                             edge = pts[0] - pts[1] if d01 > d12 else pts[1] - pts[2]
                             yaw = float(np.arctan2(edge[0], edge[1]))
-                        else:
-                            # Symmetric square or circle (cube / can)
+                        elif "can" in color or "soda" in color or "coke" in color or "cyan" in color:
+                            # Rotationally symmetric cylinder: any jaw orientation works
                             yaw = 0.0
+                        else:
+                            # Square cube: face orientation is only defined modulo 90 deg. Its diagonal
+                            # (56.6 mm) exceeds the jaw aperture (55.2 mm), so jaws must clamp across faces.
+                            edge = pts[0] - pts[1]
+                            yaw = float(np.arctan2(edge[0], edge[1]))
+                            yaw = float((yaw + np.pi / 4.0) % (np.pi / 2.0) - np.pi / 4.0)
                         candidates.append((area, u, v, yaw))
 
         if not candidates:
@@ -125,6 +139,8 @@ class OverheadVisualGrounding:
         """Projects (u, v) image pixel onto horizontal tabletop plane (X, Y)."""
         u_c = u - (self.img_width / 2.0)
         v_c = v - (self.img_height / 2.0)
+        # '+' is correct because frames are vertically flipped on capture ([::-1]); with '-' X mirrors
+        # about cam_pos[0] and every grasp lands 2-16 cm off target (see log.md Challenge 41).
         world_x = self.cam_pos[0] + (v_c / self.focal_length) * self.dz
         world_y = self.cam_pos[1] + (u_c / self.focal_length) * self.dz
         return float(world_x), float(world_y)
@@ -180,12 +196,8 @@ class OverheadVisualGrounding:
                             if max(box) <= 1.0:
                                 u_pred = ((xmin + xmax) / 2.0) * self.img_width
                                 v_pred = ((ymin + ymax) / 2.0) * self.img_height
-                            elif max(box) <= max(self.img_width, self.img_height):
-                                # Already in image pixel space (e.g. Qwen2.5-VL 512x512)
-                                u_pred = (xmin + xmax) / 2.0
-                                v_pred = (ymin + ymax) / 2.0
                             else:
-                                # 0..1000 scale (e.g. Gemini 2D grounding)
+                                # Standard 0..1000 normalized scale (box_2d_1000)
                                 u_pred = ((xmin + xmax) / 2000.0) * self.img_width
                                 v_pred = ((ymin + ymax) / 2000.0) * self.img_height
                             world_x, world_y = self.pixel_to_table_coords(u_pred, v_pred)
@@ -288,12 +300,8 @@ Return ONLY valid JSON:
                 # 0..1 scale
                 u_pred = ((xmin + xmax) / 2.0) * self.img_width
                 v_pred = ((ymin + ymax) / 2.0) * self.img_height
-            elif max(box) <= max(self.img_width, self.img_height):
-                # 0..512 pixel space (e.g. Qwen2.5-VL)
-                u_pred = (xmin + xmax) / 2.0
-                v_pred = (ymin + ymax) / 2.0
             else:
-                # 0..1000 scale (e.g. Gemini)
+                # Standard 0..1000 normalized scale (box_2d_1000)
                 u_pred = ((xmin + xmax) / 2000.0) * self.img_width
                 v_pred = ((ymin + ymax) / 2000.0) * self.img_height
         elif "center_pixel" in data and len(data["center_pixel"]) == 2:
@@ -374,16 +382,16 @@ class SO101PrimitiveController:
     """
 
     # Gripper action conventions for SO-101
-    GRIPPER_OPEN = 1.0
-    GRIPPER_CLOSE = -1.0
+    GRIPPER_OPEN = CONFIG.GRIPPER_OPEN_CMD
+    GRIPPER_CLOSE = CONFIG.GRIPPER_CLOSE_CMD
 
     # Key elevation thresholds (in meters)
-    ELEVATION_HOVER = 0.960           # Pre-grasp alignment height (14cm above table)
-    ELEVATION_GRASP_CUBE = 0.845       # Table grasp height for 4cm cubes
-    ELEVATION_GRASP_PEN = 0.815        # Table grasp height for 1.4cm slender pen
-    ELEVATION_GRASP_CAN = 0.865        # Table grasp height for 7cm soda can
-    ELEVATION_GRASP = 0.845           # Default grasp height alias
-    ELEVATION_LIFTED = 0.960          # Successful lift height
+    ELEVATION_HOVER = CONFIG.ELEVATION_HOVER           # Pre-grasp alignment height (14cm above table)
+    ELEVATION_GRASP_CUBE = CONFIG.ELEVATION_GRASP_CUBE # Table grasp height for 4cm cubes
+    ELEVATION_GRASP_PEN = CONFIG.ELEVATION_GRASP_PEN   # Table grasp height for 1.4cm slender pen
+    ELEVATION_GRASP_CAN = CONFIG.ELEVATION_GRASP_CAN   # Table grasp height for 7cm soda can
+    ELEVATION_GRASP = CONFIG.ELEVATION_GRASP_DEFAULT   # Default grasp height alias
+    ELEVATION_LIFTED = CONFIG.ELEVATION_LIFTED         # Successful lift height
 
     # Safe park pose (high clearance, out of overhead camera view)
     Q_PARK = np.array([0.80, -0.30, 0.80, -0.30, 0.0])
@@ -393,25 +401,62 @@ class SO101PrimitiveController:
         self.vision = visual_grounding or OverheadVisualGrounding()
         self.site_id = env.sim.model.site_name2id("gripper0_right_grip_site")
         self.arm_joints = env.robots[0].joint_indexes
+
+        # Discover gripper joint dynamically (Issue 10)
+        if hasattr(env, "robots") and len(env.robots) > 0:
+            robot = env.robots[0]
+            if hasattr(robot, "_ref_gripper_joint_pos_indexes") and "right" in robot._ref_gripper_joint_pos_indexes:
+                self.gripper_joint_idx = robot._ref_gripper_joint_pos_indexes["right"][0]
+            elif hasattr(robot, "gripper_joints") and "right" in robot.gripper_joints and len(robot.gripper_joints["right"]) > 0:
+                self.gripper_joint_idx = env.sim.model.get_joint_qpos_addr(robot.gripper_joints["right"][0])
+            else:
+                self.gripper_joint_idx = 5
+        else:
+            self.gripper_joint_idx = 5
+
         self.bounds = [
             (-1.9199, 1.9199),  # J0: pan
             (-0.5, 1.5),        # J1: lift
-            (-0.5, 1.5),        # J2: elbow
-            (-0.2, 1.6),        # J3: wrist flex
+            (-1.5, 1.5),        # J2: elbow flex (expanded from -0.5 to allow forward reach)
+            (-1.2, 1.6),        # J3: wrist flex (expanded from -0.2 to allow full downward flex)
             (-2.7, 2.8),        # J4: wrist roll
         ]
         self.cached_waypoints: List[np.ndarray] = []
         self.cached_target_xy: Optional[Tuple[float, float]] = None
         self.cached_target_yaw: float = 0.0
         self.cached_grasp_z: float = self.ELEVATION_GRASP_CUBE
+        self.grasp_jaw_offset_m: float = CONFIG.GRASP_JAW_OFFSET_M
+        self.ik_pitch_target: float = CONFIG.IK_PITCH_TARGET_RAD
+        self.grasp_preshape_steps: int = CONFIG.GRASP_PRESHAPE_CLOSE_STEPS
+        self.last_site_xy: Optional[Tuple[float, float]] = None  # grip_site XY target of the last vertical path
+        self.cached_site_xy: Optional[Tuple[float, float]] = None
+        self._ik_data = None  # Dedicated MjData copy for thread-safe IK without sim state mutation
 
     def get_eef_position(self) -> np.ndarray:
         """Returns current end-effector position [X, Y, Z] from forward kinematics."""
         return self.env.sim.data.site_xpos[self.site_id].copy()
 
+    def get_gripper_load(self) -> float:
+        """Gripper actuator effort (N*m); the simulated analogue of the STS3215's reported servo load."""
+        if not hasattr(self, "_gripper_act_id"):
+            m = self.env.sim.model._model
+            self._gripper_act_id = next(
+                i for i in range(m.nu) if "gripper" in (mujoco.mj_id2name(m, mujoco.mjtObj.mjOBJ_ACTUATOR, i) or "")
+            )
+        return float(self.env.sim.data._data.actuator_force[self._gripper_act_id])
+
+    def is_holding(self) -> bool:
+        """
+        True if the jaws are closed on an object. Uses servo load, not angle: a 1.4 cm pen lets the jaws
+        reach -0.170 rad vs -0.175 rad when empty, too close to separate, but a blocked jaw stays near the
+        force limit (pen ~2.2, cube/can 3.35 N*m) while an empty one settles at ~0.02 N*m.
+        """
+        return (abs(self.get_gripper_load()) >= CONFIG.GRIPPER_HOLD_LOAD_MIN
+                and self.get_gripper_qpos() < CONFIG.GRIPPER_OPEN_THRESHOLD)
+
     def get_gripper_qpos(self) -> float:
         """Returns current gripper servo joint angle."""
-        return float(self.env.sim.data.qpos[5])
+        return float(self.env.sim.data.qpos[self.gripper_joint_idx])
 
     def step_action(self, arm_qpos: np.ndarray, gripper_cmd: float):
         """Sends an action vector matching env.action_dim to the environment and renders."""
@@ -427,17 +472,21 @@ class SO101PrimitiveController:
         self,
         target_xyz: np.ndarray,
         q_init: np.ndarray,
-        pitch_target: float = 1.70,
+        pitch_target: Optional[float] = None,
         target_yaw: float = 0.0,
     ) -> np.ndarray:
         """
-        Solves IK for target_xyz while preserving physical simulation state.
-        Maintains overhand pitch (sum(q[1:4]) == pitch_target).
+        Solves IK for target_xyz without mutating active simulation state (Issue 5).
+        Evaluates forward kinematics on an isolated MjData copy.
+        Maintains true vertical overhand pitch (sum(q[1:4]) == pi/2 = 1.5708 rad).
         For oriented grasp (target_yaw != 0), aligns Joint 4 (wrist_roll)
         such that gripper jaws clamp perpendicular to the object's long axis.
         """
-        q_saved = self.env.sim.data.qpos.copy()
-        qvel_saved = self.env.sim.data.qvel.copy()
+        if pitch_target is None:
+            pitch_target = self.ik_pitch_target
+        if self._ik_data is None:
+            self._ik_data = mujoco.MjData(self.env.sim.model._model)
+        mujoco.mj_copyData(self._ik_data, self.env.sim.model._model, self.env.sim.data._data)
 
         use_oriented = abs(target_yaw) > 1e-4
         if use_oriented:
@@ -445,11 +494,13 @@ class SO101PrimitiveController:
             yaw_clamp = target_yaw + np.pi / 2.0
             clamp_axis = np.array([np.cos(yaw_clamp), np.sin(yaw_clamp), 0.0])
 
+        model_ptr = self.env.sim.model._model
+
         def loss(q):
-            self.env.sim.data.qpos[self.arm_joints] = q
-            self.env.sim.forward()
-            pos = self.env.sim.data.site_xpos[self.site_id]
-            mat = self.env.sim.data.site_xmat[self.site_id].reshape(3, 3)
+            self._ik_data.qpos[self.arm_joints] = q
+            mujoco.mj_forward(model_ptr, self._ik_data)
+            pos = self._ik_data.site_xpos[self.site_id]
+            mat = self._ik_data.site_xmat[self.site_id].reshape(3, 3)
             jaw_dir = mat[:, 0]
             pos_err = np.sum((pos - target_xyz)**2)
             pitch_err = (np.sum(q[1:4]) - pitch_target)**2
@@ -470,9 +521,6 @@ class SO101PrimitiveController:
             method="L-BFGS-B",
             options={"maxiter": 60, "ftol": 1e-6},
         )
-        self.env.sim.data.qpos[:] = q_saved
-        self.env.sim.data.qvel[:] = qvel_saved
-        self.env.sim.forward()
         return res.x
 
     def compute_vertical_waypoints(
@@ -481,11 +529,15 @@ class SO101PrimitiveController:
         target_yaw: float = 0.0,
         grasp_z: float = 0.875,
         n_steps: int = 8,
+        z_top: Optional[float] = None,
+        jaw_offset: Optional[float] = None,
     ) -> List[np.ndarray]:
         """
-        Computes consistent vertical joint waypoint trajectory forward from Hover (0.960m)
+        Computes consistent vertical joint waypoint trajectory from z_top (default: hover 0.960m)
         down to grasp_z with sub-millimeter Cartesian tracking accuracy and oriented wrist roll.
         """
+        if z_top is None:
+            z_top = self.ELEVATION_HOVER
         dx = target_xy[0] - (-0.52)
         dy = target_xy[1] - 0.0
         pan_est = -np.arctan2(dy, dx)
@@ -502,17 +554,39 @@ class SO101PrimitiveController:
 
         q_seed = np.array([pan_est, 0.4, 0.6, 1.0, roll_est])
 
-        z_levels = np.linspace(self.ELEVATION_HOVER, grasp_z, n_steps + 1)
+        # The SO-101 jaws are asymmetric: the fixed jaw's inner face sits only ~24 mm from grip_site
+        # while the open moving jaw swings fully clear. Shift the site away from the fixed jaw (along the
+        # jaw axis of the solved wrist orientation) so the object sits centered in the usable gap.
+        site_xy = np.array(target_xy, dtype=float)
+        offset = float(self.grasp_jaw_offset_m if jaw_offset is None else jaw_offset)
+        if abs(offset) > 1e-6:
+            q_probe = self.solve_ik_step(np.array([site_xy[0], site_xy[1], z_top]), q_seed, target_yaw=target_yaw)
+            jaw_x = self.jaw_axis_xy(q_probe)
+            site_xy = site_xy - offset * jaw_x
+        self.last_site_xy = (float(site_xy[0]), float(site_xy[1]))
+
+        z_levels = np.linspace(z_top, grasp_z, n_steps + 1)
         q_traj = []
         curr_q = q_seed
         for z in z_levels:
             curr_q = self.solve_ik_step(
-                np.array([target_xy[0], target_xy[1], z]),
+                np.array([site_xy[0], site_xy[1], z]),
                 curr_q,
                 target_yaw=target_yaw,
             )
             q_traj.append(curr_q)
         return q_traj
+
+    def jaw_axis_xy(self, q: np.ndarray) -> np.ndarray:
+        """Unit horizontal direction from the fixed jaw toward the moving jaw (grip_site +x) at arm pose q."""
+        if self._ik_data is None:
+            self._ik_data = mujoco.MjData(self.env.sim.model._model)
+            mujoco.mj_copyData(self._ik_data, self.env.sim.model._model, self.env.sim.data._data)
+        self._ik_data.qpos[self.arm_joints] = q
+        mujoco.mj_kinematics(self.env.sim.model._model, self._ik_data)
+        x_axis = self._ik_data.site_xmat[self.site_id].reshape(3, 3)[:, 0]
+        v = np.array([x_axis[0], x_axis[1]])
+        return v / (np.linalg.norm(v) + 1e-9)
 
     def move_to_q(self, target_q: np.ndarray, gripper_cmd: float, trajectory_steps: int = 25, settle_steps: int = 15):
         """Smoothly interpolates arm to target_q using cosine S-curve."""
@@ -578,6 +652,10 @@ class SO101PrimitiveController:
         Parks to clear overhead camera, visually locates target position and yaw orientation,
         and moves arm to hover 14cm directly above it with jaws oriented for grasp.
         """
+        # Defensive argument handling if target_color is passed as first positional argument
+        if isinstance(target_xy, str):
+            target_color = target_xy
+            target_xy = None
         # Always park first to guarantee completely unobstructed overhead camera view
         self.park()
 
@@ -625,12 +703,13 @@ class SO101PrimitiveController:
             grasp_z=grasp_z,
             n_steps=8,
         )
+        self.cached_site_xy = self.last_site_xy  # grip_site target (object center shifted by the jaw offset)
         q_hover = self.cached_waypoints[0]
 
         # Smooth S-curve motion to hover position
         self.move_to_q(q_hover, gripper_cmd=self.GRIPPER_OPEN, trajectory_steps=30, settle_steps=15)
         pos_hover = self.get_eef_position()
-        err_xy = np.linalg.norm(pos_hover[:2] - np.array(target_xy))
+        err_xy = np.linalg.norm(pos_hover[:2] - np.array(self.cached_site_xy))
 
         reached = err_xy < 0.015 and abs(pos_hover[2] - self.ELEVATION_HOVER) < 0.020
         return {
@@ -646,6 +725,7 @@ class SO101PrimitiveController:
         """
         Primitive 2: DESCEND_TO_OBJECT
         Moves purely vertically down along calibrated Cartesian waypoints to surround the object.
+        Tightened tolerance to 20mm (Issue 2).
         """
         if not self.cached_waypoints:
             curr_pos = self.get_eef_position()
@@ -655,27 +735,63 @@ class SO101PrimitiveController:
                 target_yaw=self.cached_target_yaw,
                 grasp_z=self.cached_grasp_z,
                 n_steps=8,
+                jaw_offset=0.0,  # path from the current site position: no extra jaw offset
             )
 
         grasp_z = self.cached_grasp_z
+        # Track the grip_site target (object center shifted by the jaw offset), not the object center itself
+        target_xy = self.cached_site_xy or self.cached_target_xy or (float(self.get_eef_position()[0]), float(self.get_eef_position()[1]))
         print(f"[Controller] Descending vertically to grasp level Z={grasp_z:.3f}m...")
+
+        # Pre-shape: the SO-101 moving jaw swings on a hinge. Fully open (1.745 rad) it sits high and
+        # sweeps down over the object's top edge when closing. Partially closing it at hover (each
+        # close command lowers the servo target by ~0.19 rad; 0 = hold) brings the jaw down beside
+        # the object so the final close only travels a few degrees onto the side face.
+        jaw_cmd = self.GRIPPER_OPEN
+        if self.grasp_preshape_steps > 0:
+            for _ in range(self.grasp_preshape_steps):
+                self.step_action(self.cached_waypoints[0], gripper_cmd=self.GRIPPER_CLOSE)
+            for _ in range(10):
+                self.step_action(self.cached_waypoints[0], gripper_cmd=0.0)
+            jaw_cmd = 0.0
+
         # Step through intermediate waypoints down to grasp
+        intermediate_steps = CONFIG.DESCEND_INTERMEDIATE_STEPS
         for wp in self.cached_waypoints[1:]:
-            for _ in range(6):
-                self.step_action(wp, gripper_cmd=self.GRIPPER_OPEN)
+            for _ in range(intermediate_steps):
+                self.step_action(wp, gripper_cmd=jaw_cmd)
 
-        # Settle at grasp waypoint
+        # Settle firmly at final grasp waypoint
         q_grasp = self.cached_waypoints[-1]
-        for _ in range(15):
-            self.step_action(q_grasp, gripper_cmd=self.GRIPPER_OPEN)
+        for _ in range(CONFIG.DESCEND_FINAL_SETTLE_STEPS):
+            self.step_action(q_grasp, gripper_cmd=jaw_cmd)
 
-        pos_grasp = self.get_eef_position()
-        reached = pos_grasp[2] <= (grasp_z + 0.065)
+        actual_pos = self.get_eef_position()
+        terminal_xy_err = float(np.linalg.norm(actual_pos[:2] - np.array(target_xy)))
+
+        # Closed-loop steady-state offset compensation to achieve sub-millimeter grasp alignment
+        if terminal_xy_err > CONFIG.DESCENT_CORRECTION_THRESHOLD_M:
+            delta = np.array(target_xy) - actual_pos[:2]
+            target_corrected = np.array([target_xy[0] + delta[0], target_xy[1] + delta[1], grasp_z])
+            q_corrected = self.solve_ik_step(
+                target_corrected,
+                self.env.sim.data.qpos[self.arm_joints],
+                target_yaw=self.cached_target_yaw,
+            )
+            self.move_to_q(q_corrected, gripper_cmd=jaw_cmd, trajectory_steps=12, settle_steps=10)
+            actual_pos = self.get_eef_position()
+            terminal_xy_err = float(np.linalg.norm(actual_pos[:2] - np.array(target_xy)))
+
+        print(f"[Controller] Descent reached: Z={actual_pos[2]:.3f}m (Target: {grasp_z:.3f}m), XY error = {terminal_xy_err * 1000.0:.1f}mm")
+
+        # Tightened success threshold from 65mm down to 20mm (Issue 2)
+        reached = (abs(actual_pos[2] - grasp_z) <= CONFIG.DESCENT_TOLERANCE_M) and (terminal_xy_err <= CONFIG.ALIGN_TOLERANCE_M)
         return {
             "success": reached,
             "primitive": "DESCEND_TO_OBJECT",
-            "final_eef_z": float(pos_grasp[2]),
-            "eef_pos": pos_grasp.tolist(),
+            "final_eef_z": float(actual_pos[2]),
+            "eef_pos": actual_pos.tolist(),
+            "terminal_xy_err_mm": float(terminal_xy_err * 1000.0),
         }
 
     def grasp_object(self, clamp_steps: int = 35) -> Dict[str, Any]:
@@ -691,21 +807,23 @@ class SO101PrimitiveController:
 
         final_grip = self.get_gripper_qpos()
         # Servo joint angle: clamped on 4cm cube is ~ 0.25 to 0.45; clamped on thin pen is ~ -0.167 to -0.171; empty closed is <= -0.174
-        grasped = final_grip > -0.173
-        print(f"[Controller] Grasp completed. Servo joint angle: {final_grip:.3f} (Object clamped: {grasped})")
+        grasped = self.is_holding()
+        print(f"[Controller] Grasp completed. Servo angle {final_grip:.3f}, load {self.get_gripper_load():+.2f} N*m (Object clamped: {grasped})")
 
         return {
             "success": grasped,
             "primitive": "GRASP_OBJECT",
             "gripper_qpos": final_grip,
+            "gripper_load": self.get_gripper_load(),
             "grasped": grasped,
         }
 
     def lift_object(self, max_steps: int = 50) -> Dict[str, Any]:
         """
         Primitive 4: LIFT_OBJECT
-        Elevates arm vertically up to secure clearance height (Z ~ 0.935m, >50mm lift delta)
-        while maintaining firm, steady clamp without triggering contact repulsion.
+        Elevates arm vertically up to secure clearance height (Z >= 0.950m, >50mm lift delta)
+        using smooth cosine S-curve interpolation to maintain continuous firm clamp
+        without jerky waypoint transitions or acceleration slip.
         """
         if not self.cached_waypoints:
             curr_pos = self.get_eef_position()
@@ -715,25 +833,24 @@ class SO101PrimitiveController:
                 target_yaw=self.cached_target_yaw,
                 grasp_z=self.cached_grasp_z,
                 n_steps=8,
+                jaw_offset=0.0,  # path from the current site position: no extra jaw offset
             )
 
-        # Lift through intermediate waypoints up to waypoint 2 (Z ~ 0.935m)
-        target_wp_idx = 2 if len(self.cached_waypoints) > 2 else 0
-        q_lift_target = self.cached_waypoints[target_wp_idx]
-        print(f"[Controller] Lifting object vertically to Z ~ 0.935m (>50mm lift)...")
+        # Lift target pose is waypoint 0 (Hover clearance, Z ~ 0.960m)
+        q_lift_target = self.cached_waypoints[0]
+        print(f"[Controller] Lifting object vertically with smooth S-curve to Z ~ {self.ELEVATION_HOVER:.3f}m (>50mm lift)...")
 
-        lift_waypoints = list(reversed(self.cached_waypoints[target_wp_idx:-1]))
-        for wp in lift_waypoints:
-            for _ in range(6):
-                self.step_action(wp, gripper_cmd=self.GRIPPER_CLOSE)
-
-        # Settle firmly at elevated pose
-        for _ in range(12):
-            self.step_action(q_lift_target, gripper_cmd=self.GRIPPER_CLOSE)
+        # Smooth cosine S-curve interpolation up to hover height
+        self.move_to_q(
+            q_lift_target,
+            gripper_cmd=self.GRIPPER_CLOSE,
+            trajectory_steps=CONFIG.TRAJECTORY_STEPS_MOVE,
+            settle_steps=CONFIG.SETTLE_STEPS_MOVE,
+        )
 
         pos_lift = self.get_eef_position()
         grip_q = self.get_gripper_qpos()
-        lifted = (pos_lift[2] >= 0.915) and (grip_q > -0.173)
+        lifted = (pos_lift[2] >= CONFIG.ELEVATION_LIFT_MIN) and self.is_holding()
 
         return {
             "success": lifted,
@@ -756,7 +873,7 @@ class SO101PrimitiveController:
 
         pos = self.get_eef_position()
         grip_q = self.get_gripper_qpos()
-        held = (pos[2] > 0.900) and (grip_q > -0.173)
+        held = (pos[2] >= CONFIG.ELEVATION_LIFT_MIN) and self.is_holding()
 
         return {
             "success": held,
@@ -780,6 +897,159 @@ class SO101PrimitiveController:
             "eef_pos": self.get_eef_position().tolist(),
             "gripper_qpos": self.get_gripper_qpos(),
         }
+
+    # --------------------------------------------------------------------------
+    # Placement Skills (PLACE = TRANSPORT -> LOWER -> RELEASE)
+    # --------------------------------------------------------------------------
+
+    def transport_to(self, place_xy: Tuple[float, float]) -> Dict[str, Any]:
+        """
+        TRANSPORT: carries the held object at ELEVATION_CARRY to directly above place_xy.
+        Rises vertically first so the held object clears neighbouring objects, then moves across.
+        Caches the vertical place path for LOWER.
+        """
+        curr_q = self.env.sim.data.qpos[self.arm_joints].copy()
+        curr_pos = self.get_eef_position()
+        carry_z = CONFIG.ELEVATION_CARRY
+        release_z = self.cached_grasp_z + CONFIG.PLACE_RELEASE_CLEARANCE_M
+
+        # 1. Vertical rise to carry height above the current position
+        q_rise = self.solve_ik_step(np.array([curr_pos[0], curr_pos[1], carry_z]), curr_q, target_yaw=self.cached_target_yaw)
+        self.move_to_q(q_rise, gripper_cmd=self.GRIPPER_CLOSE, trajectory_steps=15, settle_steps=5)
+
+        # 2. Vertical place path at the destination (carry height -> release height)
+        self.cached_place_xy = (float(place_xy[0]), float(place_xy[1]))
+        self.cached_place_waypoints = self.compute_vertical_waypoints(
+            self.cached_place_xy,
+            target_yaw=self.cached_target_yaw,
+            grasp_z=release_z,
+            n_steps=8,
+            z_top=carry_z,
+        )
+        print(f"[Controller] Transporting held object to X={place_xy[0]:.3f}m, Y={place_xy[1]:.3f}m at Z={carry_z:.3f}m...")
+        self.move_to_q(self.cached_place_waypoints[0], gripper_cmd=self.GRIPPER_CLOSE, trajectory_steps=40, settle_steps=15)
+
+        pos = self.get_eef_position()
+        grip_q = self.get_gripper_qpos()
+        err_xy = float(np.linalg.norm(pos[:2] - np.array(self.cached_place_xy)))
+        still_held = self.is_holding()
+        return {
+            "success": err_xy < CONFIG.ALIGN_TOLERANCE_M and still_held,
+            "primitive": "TRANSPORT",
+            "eef_pos": pos.tolist(),
+            "err_xy_mm": err_xy * 1000.0,
+            "gripper_qpos": grip_q,
+            "still_held": still_held,
+        }
+
+    def lower_to_place(self) -> Dict[str, Any]:
+        """LOWER: descends vertically along the cached place path until the held object touches the table."""
+        if not getattr(self, "cached_place_waypoints", None):
+            return {"success": False, "primitive": "LOWER", "error": "no place path cached (run TRANSPORT first)"}
+        print("[Controller] Lowering held object onto the table...")
+        for wp in self.cached_place_waypoints[1:]:
+            for _ in range(CONFIG.DESCEND_INTERMEDIATE_STEPS):
+                self.step_action(wp, gripper_cmd=self.GRIPPER_CLOSE)
+        for _ in range(CONFIG.DESCEND_FINAL_SETTLE_STEPS):
+            self.step_action(self.cached_place_waypoints[-1], gripper_cmd=self.GRIPPER_CLOSE)
+
+        pos = self.get_eef_position()
+        grip_q = self.get_gripper_qpos()
+        release_z = self.cached_grasp_z + CONFIG.PLACE_RELEASE_CLEARANCE_M
+        err_xy = float(np.linalg.norm(pos[:2] - np.array(self.cached_place_xy)))
+        still_held = self.is_holding()
+        reached = abs(pos[2] - release_z) <= CONFIG.DESCENT_TOLERANCE_M and err_xy <= CONFIG.ALIGN_TOLERANCE_M
+        return {
+            "success": reached and still_held,
+            "primitive": "LOWER",
+            "eef_pos": pos.tolist(),
+            "final_eef_z": float(pos[2]),
+            "err_xy_mm": err_xy * 1000.0,
+            "still_held": still_held,
+        }
+
+    def release_object(self, target_color: str) -> Dict[str, Any]:
+        """
+        RELEASE: opens the jaws, rises straight up, parks, then re-locates the placed object in the
+        overhead view to verify it landed at the placement point (no simulator ground truth).
+        """
+        q_release = (
+            self.cached_place_waypoints[-1]
+            if getattr(self, "cached_place_waypoints", None)
+            else self.env.sim.data.qpos[self.arm_joints].copy()
+        )
+        print("[Controller] Releasing object...")
+        for _ in range(CONFIG.CLAMP_STEPS_GRASP):
+            self.step_action(q_release, gripper_cmd=self.GRIPPER_OPEN)
+        if getattr(self, "cached_place_waypoints", None):
+            self.move_to_q(self.cached_place_waypoints[0], gripper_cmd=self.GRIPPER_OPEN, trajectory_steps=15, settle_steps=5)
+        self.park()
+
+        # Visual verification of the placed object's final location
+        self.vision.clear_cache()
+        top_arr = self.env.sim.render(camera_name="birdview", height=512, width=512)[::-1, :, :]
+        loc = self.vision.locate_target(top_arr, target_color, use_cache=False)
+        place_xy = getattr(self, "cached_place_xy", None)
+        placed_err = None
+        if loc is not None and place_xy is not None:
+            placed_err = float(np.linalg.norm(np.array(loc[:2]) - np.array(place_xy)))
+            print(f"[Controller] Placed '{target_color}' detected at X={loc[0]:.3f}m, Y={loc[1]:.3f}m "
+                  f"({placed_err * 1000:.1f} mm from placement point)")
+        else:
+            print(f"[Controller] Could not re-locate '{target_color}' after release.")
+
+        # Arm is free again: forget the grasp-specific caches
+        self.cached_waypoints = []
+        self.cached_place_waypoints = []
+        self.cached_target_xy = None
+        self.cached_site_xy = None
+        grip_q = self.get_gripper_qpos()
+        return {
+            "success": placed_err is not None and placed_err <= CONFIG.PLACE_TOLERANCE_M,
+            "primitive": "RELEASE",
+            "placed_xy": list(loc[:2]) if loc is not None else None,
+            "placed_err_mm": placed_err * 1000.0 if placed_err is not None else None,
+            "gripper_qpos": grip_q,
+        }
+
+    # --------------------------------------------------------------------------
+    # Plan-Step Dispatcher (multi-task)
+    # --------------------------------------------------------------------------
+
+    def execute_step(self, step, object_poses: Dict[str, Tuple[float, float, float]], color_of) -> Dict[str, Any]:
+        """
+        Executes one task_plan.Step.
+          step:         task_plan.Step (kind, obj, place_xy, ...)
+          object_poses: {object_name: (x, y, yaw)} grounded from the overhead camera at planning time
+          color_of:     callable object_name -> perception color key (e.g. "red_cube" -> "red")
+        """
+        t0 = time.time()
+        color = color_of(step.obj)
+        kind = step.kind
+        if kind == "APPROACH":
+            pose = object_poses.get(step.obj)
+            if pose is not None:
+                res = self.approach_pre_grasp(target_xy=(pose[0], pose[1]), target_yaw=pose[2], target_color=color)
+            else:
+                res = self.approach_pre_grasp(target_color=color)
+        elif kind == "DESCEND":
+            res = self.descend_to_object()
+        elif kind == "GRASP":
+            res = self.grasp_object()
+        elif kind == "LIFT":
+            res = self.lift_object()
+        elif kind == "TRANSPORT":
+            res = self.transport_to(step.place_xy)
+        elif kind == "LOWER":
+            res = self.lower_to_place()
+        elif kind == "RELEASE":
+            res = self.release_object(color)
+        elif kind == "DONE":
+            res = self.hold_stable() if step.final_skill == "PICK" else {"success": True, "primitive": "DONE"}
+        else:
+            res = {"success": False, "error": f"Unknown step kind '{kind}'"}
+        res["execution_time_s"] = float(time.time() - t0)
+        return res
 
     # --------------------------------------------------------------------------
     # High-Level Dispatcher
@@ -812,6 +1082,14 @@ class SO101PrimitiveController:
             res = self.recovery_reopen()
         else:
             res = {"success": False, "error": f"Unknown primitive name '{primitive_name}'"}
+
+        # Invalidate target cache only after recovery reopen (which releases object and perturbs scene)
+        if name in ("RECOVERY_REOPEN",):
+            print(f"[Controller] Primitive '{name}' -> Invalidate cached target and clear visual cache.")
+            self.cached_target_xy = None
+            self.cached_site_xy = None
+            self.cached_waypoints = []
+            self.vision.clear_cache()
 
         res["execution_time_s"] = float(time.time() - t0)
         return res

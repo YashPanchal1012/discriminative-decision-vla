@@ -37,7 +37,7 @@ import sys
 import time
 import argparse
 from concurrent.futures import ThreadPoolExecutor
-from typing import Optional, Any, List
+from typing import Optional, Any, List, Dict, Tuple
 import numpy as np
 from PIL import Image
 
@@ -51,18 +51,23 @@ for p in [SRC_DIR, ROBOSUITE_DIR, os.path.join(SRC_DIR, "planning"), os.path.joi
         sys.path.insert(0, p)
 
 # Modular imports
+from config import SO101Config, CONFIG
 from teleop import SO101InteractiveKeyboard
 from planning import (
     VLMPlannerEngine,
-    PLANNING_SYSTEM_PROMPT,
     ProgressionGuard,
     print_plan_banner,
     format_instruction,
     save_dual_camera_snapshot,
     load_environment_variables,
     LayaDecisionClient,
-    H2ODecisionClient,
-    extract_json,
+    OBJECT_CATALOG,
+    ENV_OBJECTS,
+    TaskPlan,
+    PlanError,
+    parse_skills,
+    expand_plan,
+    build_decision_options,
 )
 from controllers.primitive_controller import SO101PrimitiveController, OverheadVisualGrounding
 import robosuite as suite
@@ -72,12 +77,37 @@ from robosuite.controllers import load_part_controller_config
 load_environment_variables(REPO_ROOT)
 
 
+class DualTeeLogger:
+    """Tees stdout/stderr output simultaneously to the console and a session text log file."""
+
+    def __init__(self, filepath: str):
+        os.makedirs(os.path.dirname(os.path.abspath(filepath)), exist_ok=True)
+        self.terminal = sys.stdout
+        self.log_file = open(filepath, "a", encoding="utf-8")
+        print(f"[Logger] Exporting session terminal logs to: {os.path.abspath(filepath)}")
+
+    def write(self, message):
+        self.terminal.write(message)
+        self.log_file.write(message)
+        self.log_file.flush()
+
+    def flush(self):
+        self.terminal.flush()
+        self.log_file.flush()
+
+    def close(self):
+        try:
+            self.log_file.close()
+        except Exception:
+            pass
+
+
 def create_environment(env_type: str = "multi"):
     """Configures and instantiates the Robosuite simulation environment for SO-101."""
     joint_config = load_part_controller_config(default_controller="JOINT_POSITION")
     joint_config["gripper"] = {"type": "GRIP"}
-    joint_config["kp_limits"] = [0, 2000]
-    joint_config["kp"] = 600
+    joint_config["kp_limits"] = [CONFIG.KP_MIN, CONFIG.KP_MAX]
+    joint_config["kp"] = CONFIG.KP_DEFAULT
     joint_config["input_type"] = "absolute"
     controller_configs = {"type": "BASIC", "body_parts": {"right": joint_config}}
 
@@ -138,14 +168,12 @@ def print_session_banner():
 
 def main():
     parser = argparse.ArgumentParser(description="Live Robosuite session with real-time VLM planner.")
-    parser.add_argument("--backend", choices=["local_qwen", "gemini", "openrouter", "colab", "none"], default="gemini")
-    parser.add_argument("--colab_url", type=str, default=None, help="Remote Colab VLM server endpoint URL")
-    parser.add_argument("--api_key", type=str, default=None)
-    parser.add_argument("--model_id", type=str, default="qwen/qwen-2.5-vl-72b-instruct", help="Model slug for OpenRouter")
+    parser.add_argument("--backend", choices=["colab", "gemini", "none"], default="colab", help="VLM perception backend")
+    parser.add_argument("--colab_url", type=str, default=None, help="Remote Colab VLM server endpoint URL (or set COLAB_VLM_URL)")
+    parser.add_argument("--api_key", type=str, default=None, help="Gemini API key (or set GEMINI_API_KEY)")
     parser.add_argument("--env", choices=["single", "multi"], default="multi", help="Table setup: 'multi' or 'single'")
-    parser.add_argument("--decision_backend", choices=["laya", "h2o", "both", "none"], default="laya", help="Discriminative decision layer")
+    parser.add_argument("--decision_backend", choices=["laya", "none"], default="laya", help="System 1 decision layer ('none' = rule fallback only)")
     parser.add_argument("--vlm_model", type=str, default="gemini-3.5-flash-lite", help="Gemini model slug")
-    parser.add_argument("--local_model_id", type=str, default="Qwen/Qwen2.5-VL-3B-Instruct", help="Local Hugging Face model ID")
     parser.add_argument("--auto", action="store_true", help="Automatically execute winner primitives in closed-loop")
     parser.add_argument("--target_color", choices=["red", "green", "blue", "yellow", "pen", "can", "soda"], default="red")
     parser.add_argument(
@@ -154,19 +182,44 @@ def main():
         default="hsv",
         help="Target perception method: 'hsv', 'vlm', or 'hybrid'",
     )
+    parser.add_argument(
+        "--log_file",
+        type=str,
+        nargs="?",
+        const="auto",
+        default=None,
+        help="Path to export terminal output (.txt). Pass without argument for auto timestamped file in data/session_logs/",
+    )
     args = parser.parse_args()
+
+    # Session Terminal Output Logger Setup
+    tee_logger = None
+    if args.log_file is not None:
+        if args.log_file == "auto":
+            timestamp = time.strftime("%Y%m%d_%H%M%S")
+            log_path = os.path.join(REPO_ROOT, "data", "session_logs", f"session_{timestamp}.txt")
+        else:
+            log_path = os.path.abspath(args.log_file)
+        tee_logger = DualTeeLogger(log_path)
+        sys.stdout = tee_logger
+        sys.stderr = tee_logger
 
     # 1. Environment & Teleop
     env = create_environment(args.env)
     site_id = env.sim.model.site_name2id("gripper0_right_grip_site")
+    gripper_joint_idx = 5
+    if hasattr(env, "robots") and len(env.robots) > 0:
+        robot = env.robots[0]
+        if hasattr(robot, "_ref_gripper_joint_pos_indexes") and "right" in robot._ref_gripper_joint_pos_indexes:
+            gripper_joint_idx = robot._ref_gripper_joint_pos_indexes["right"][0]
+        elif hasattr(robot, "gripper_joints") and "right" in robot.gripper_joints and len(robot.gripper_joints["right"]) > 0:
+            gripper_joint_idx = env.sim.model.get_joint_qpos_addr(robot.gripper_joints["right"][0])
     device = SO101InteractiveKeyboard(speed=1.0)
     obs = env.reset()
     device.sync_qpos(env.sim.data.qpos[env.robots[0].joint_indexes], gripper_closed=False)
 
     # 2. Primitive Controller & Perception
     api_key = args.api_key or os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
-    if args.backend == "openrouter":
-        api_key = args.api_key or os.environ.get("OPENROUTER_API_KEY")
 
     visual_grounding = OverheadVisualGrounding(
         perception_mode=args.perception,
@@ -184,51 +237,189 @@ def main():
             backend=args.backend,
             api_key=api_key,
             vlm_model=args.vlm_model,
-            model_id=args.model_id,
-            local_model_id=args.local_model_id,
             colab_url=args.colab_url,
         )
 
     laya_client = None
-    h2o_client = None
-    if args.decision_backend in ["laya", "both"]:
+    if args.decision_backend == "laya":
         try:
             laya_client = LayaDecisionClient()
             print("[Laya Decision Layer] Active (Native PyTorch ModernBERT on GPU)")
         except Exception as e:
             print(f"[Laya Decision Layer] Failed to initialize: {e}")
 
-    if args.decision_backend in ["h2o", "both"]:
-        h2o_client = H2ODecisionClient()
-        if h2o_client.is_healthy():
-            print("[H2O Decision Layer] Connected to http://localhost:8080/v1/systemone (Active)")
-        else:
-            print("[H2O Decision Layer] Offline (start llama-server on port 8080 to enable)")
-
-    def _run_decisions(plan_dict, pos, grip):
-        results = []
-        state_kwargs = {
-            "visual_state": plan_dict.get("visual_state", {}),
-            "reasoning": plan_dict.get("reasoning", {}),
-            "telemetry": {"eef_z": pos[2], "gripper_qpos": grip},
-            "current_stage": plan_dict.get("current_stage"),
-            "vlm_proposed_intent": plan_dict.get("next_subgoal_intent"),
-        }
-        if laya_client and laya_client.is_healthy():
-            results.append(laya_client.decide_action_primitive(**state_kwargs))
-        if h2o_client and h2o_client.is_healthy():
-            results.append(h2o_client.decide_action_primitive(**state_kwargs))
-        return results[0] if len(results) == 1 else (results if len(results) > 1 else None)
-
     print_session_banner()
 
-    # Session State
-    current_target_color = args.target_color
-    last_winner_primitive = None
+    # ------------------------------------------------------------------
+    # Session state
+    # ------------------------------------------------------------------
+    available_objects = ENV_OBJECTS[args.env]
+
+    def color_of(name: str) -> str:
+        return OBJECT_CATALOG[name]["color"]
+
+    instruction = format_instruction(args.target_color)
+    plan: Optional[TaskPlan] = None
+    pointer = 0                                   # index of the next plan step to execute
+    object_poses: Dict[str, Tuple[float, float, float]] = {}   # name -> (x, y, yaw) from overhead camera
+    pending_action: Optional[Tuple[str, int]] = None            # verified action awaiting manual execution
     auto_trigger_pending = bool(args.auto)
     executor = ThreadPoolExecutor(max_workers=1)
-    active_future = None
+    active_job: Optional[Tuple[str, Any]] = None  # ("plan" | "decide", future)
     query_counter = 0
+
+    def sync_keyboard():
+        device.sync_qpos(
+            env.sim.data.qpos[env.robots[0].joint_indexes],
+            gripper_closed=(controller.get_gripper_qpos() < CONFIG.GRIPPER_OPEN_THRESHOLD),
+        )
+
+    def capture_views() -> Tuple[Image.Image, Image.Image]:
+        side = env.sim.render(camera_name="sideview", height=512, width=512)[::-1, :, :]
+        top = env.sim.render(camera_name="birdview", height=512, width=512)[::-1, :, :]
+        return Image.fromarray(side), Image.fromarray(top)
+
+    def ground_objects() -> Dict[str, Tuple[float, float, float]]:
+        """Parks the arm (unobstructed overhead view) and locates every object in the scene."""
+        controller.park()
+        sync_keyboard()
+        controller.vision.clear_cache()
+        top = env.sim.render(camera_name="birdview", height=512, width=512)[::-1, :, :]
+        poses = {}
+        for name in available_objects:
+            loc = controller.vision.locate_target(top, color_of(name), use_cache=False)
+            if loc is not None:
+                poses[name] = (float(loc[0]), float(loc[1]), float(loc[2]))
+                print(f"             [Grounding] {name:<11} X={loc[0]:+.3f}m Y={loc[1]:+.3f}m Yaw={np.degrees(loc[2]):+.1f}°")
+            else:
+                print(f"             [Grounding] {name:<11} not found")
+        return poses
+
+    def object_xy() -> Dict[str, Tuple[float, float]]:
+        return {k: (v[0], v[1]) for k, v in object_poses.items()}
+
+    def telemetry_for(step_indices: List[int]) -> Dict[str, Any]:
+        eef = env.sim.data.site_xpos[site_id].copy()
+        errors: Dict[str, float] = {}
+        for i in step_indices:
+            st = plan.steps[i]
+            xy = st.target_xy(object_xy())
+            if xy is not None and st.target_desc not in errors:
+                errors[st.target_desc] = float(np.linalg.norm(eef[:2] - np.array(xy))) * 1000.0
+        return {"eef_z": float(eef[2]), "gripper_qpos": controller.get_gripper_qpos(),
+                "gripper_load": controller.get_gripper_load(), "planar_errors": errors}
+
+    def print_task_plan(p: TaskPlan, reasoning: str = ""):
+        print("\n" + "=" * 70)
+        print(f"  TASK PLAN: {p.summary()}")
+        print("=" * 70)
+        if reasoning:
+            print(f"  VLM reasoning: {reasoning}")
+        for i, st in enumerate(p.steps):
+            extra = f"  -> place at ({st.place_xy[0]:+.3f}, {st.place_xy[1]:+.3f})" if st.place_xy else ""
+            print(f"    {i:2d}. {st.key}{extra}")
+        for w in p.warnings:
+            print(f"  [Plan Warning] {w}")
+        print("=" * 70 + "\n")
+
+    def submit_planning():
+        """System 2 task planning: ground objects, capture views, ask the VLM for a skill sequence."""
+        nonlocal active_job, query_counter, object_poses
+        if planner is None:
+            print("\n[Planner] Backend is disabled (--backend none).")
+            return
+        if active_job is not None:
+            print("\n[Planner] A query is already running in background! Please wait for it to finish.")
+            return
+        query_counter += 1
+        print(f"\n[Task Planning #{query_counter}] Instruction: '{instruction}'")
+        object_poses = ground_objects()
+        img_side, img_top = capture_views()
+        save_dual_camera_snapshot(img_side, img_top, query_counter)
+        present = [o for o in available_objects if o in object_poses]
+        q_id, inst = query_counter, instruction
+
+        def _job():
+            t0 = time.time()
+            data = planner.plan_task(img_side, img_top, inst, present)
+            return data, time.time() - t0, q_id, inst
+
+        active_job = ("plan", executor.submit(_job))
+
+    def submit_decision():
+        """One perception -> decision cycle for the current plan step."""
+        nonlocal active_job, query_counter
+        if planner is None:
+            print("\n[Planner] Backend is disabled (--backend none).")
+            return
+        if active_job is not None:
+            print("\n[Planner] A query is already running in background! Please wait for it to finish.")
+            return
+        query_counter += 1
+        criteria, actions = build_decision_options(plan, pointer)
+        window = [i for kind, i in actions.values() if kind == "step"]
+        telemetry = telemetry_for(window)
+        focus_step = plan.steps[min(pointer, len(plan.steps) - 1)]
+        focus = OBJECT_CATALOG[focus_step.obj]["display"]
+        reference = OBJECT_CATALOG[focus_step.reference]["display"] if focus_step.reference else None
+        img_side, img_top = capture_views()
+        dual_path = save_dual_camera_snapshot(img_side, img_top, query_counter)
+        err_txt = ", ".join(f"{d}: {e:.1f}mm" for d, e in telemetry["planar_errors"].items())
+        print(f"\n[Decision #{query_counter}] Expected step: {focus_step.key} | EEF Z={telemetry['eef_z']:.3f}m, "
+              f"Gripper={telemetry['gripper_qpos']:.2f} | {err_txt} | Saved: {dual_path}")
+        print(f"             Options for Laya: {list(criteria)}")
+        q_id, inst = query_counter, instruction
+
+        def _job():
+            t0 = time.time()
+            perception = planner.perceive(img_side, img_top, inst, focus, reference)
+            decision = None
+            if perception.get("visual_state") and laya_client and laya_client.is_healthy():
+                decision = laya_client.decide_action_primitive(
+                    perception.get("visual_state", {}), perception.get("reasoning", {}), telemetry, criteria
+                )
+            return perception, decision, actions, time.time() - t0, q_id
+
+        active_job = ("decide", executor.submit(_job))
+
+    def execute_action(act: Tuple[str, int]) -> bool:
+        """Executes a verified action. Returns True if the task is complete."""
+        nonlocal pointer, plan, auto_trigger_pending
+        kind, idx = act
+        if kind == "replan":
+            print("\n[Execution] REPLAN requested: discarding current plan.")
+            plan = None
+            auto_trigger_pending = bool(args.auto)
+            return False
+        if kind == "recover":
+            st = plan.steps[min(pointer, len(plan.steps) - 1)]
+            print(f"\n[Execution] RECOVER: reopening and re-acquiring the {st.obj}...")
+            res = controller.recovery_reopen()
+            print(f"[Execution] Result: {res}\n")
+            object_poses.pop(st.obj, None)          # object may have moved: re-locate it on the next APPROACH
+            approach = ProgressionGuard._sibling(plan, min(pointer, len(plan.steps) - 1), "APPROACH")
+            pointer = approach if approach is not None else 0
+            sync_keyboard()
+            return False
+
+        st = plan.steps[idx]
+        print(f"\n[Execution] Step {idx}: >>> {st.key} <<<")
+        res = controller.execute_step(st, object_poses, color_of)
+        print(f"[Execution] Result: {res}\n")
+        sync_keyboard()
+        if res.get("success"):
+            pointer = idx + 1
+            if st.kind == "RELEASE" and res.get("placed_xy"):
+                yaw = object_poses.get(st.obj, (0.0, 0.0, 0.0))[2]
+                object_poses[st.obj] = (res["placed_xy"][0], res["placed_xy"][1], yaw)
+            if st.kind == "DONE":
+                print("\n" + "=" * 65)
+                print(f"  [TASK COMPLETE] '{plan.instruction}' ({plan.summary()})")
+                print("=" * 65 + "\n")
+                return True
+        else:
+            pointer = idx
+        return False
 
     try:
         while True:
@@ -240,196 +431,92 @@ def main():
                 print("\n[Simulator] Manual reset triggered...")
                 obs = env.reset()
                 device.reset_state()
+                plan, pointer, pending_action = None, 0, None
+                object_poses = {}
+                controller.cached_target_xy = None
+                controller.cached_waypoints = []
+                controller.vision.clear_cache()
+                sync_keyboard()
                 continue
 
-            # 2. Dynamic target switching
+            # 2. Target switching: sets a default pick-and-lift instruction (multi-object only)
             new_target = device.check_target_switch()
-            if new_target is not None and new_target != current_target_color:
-                current_target_color = new_target
-                controller.cached_target_xy = None
-                controller.cached_target_yaw = 0.0
-                print(f"\n[Target Switched] Active object: >>> {current_target_color.upper()} <<<")
-                print(f"                 Default command: '{format_instruction(current_target_color)}'\n")
+            if new_target is not None and args.env != "single":
+                instruction = format_instruction(new_target)
+                plan, pointer, pending_action = None, 0, None
+                print(f"\n[Target Switched] Instruction: '{instruction}' (press P to plan)\n")
 
-            # 3. Background VLM query completion handling
-            if active_future is not None and active_future.done():
+            # 3. Background job completion
+            if active_job is not None and active_job[1].done():
+                job_kind, fut = active_job
+                active_job = None
                 try:
-                    plan, decision_res, elapsed, q_id = active_future.result()
-                    print_plan_banner(plan, decision_res, elapsed, q_id)
-
-                    # Arbitration: System 1 (ModernBERT) vs System 2 (VLM)
-                    candidate = ProgressionGuard.arbitrate(plan.get("next_subgoal_intent"), decision_res)
-
-                    # Physical Telemetry Progression Guard
-                    eef_now = env.sim.data.site_xpos[site_id].copy()
-                    grip_q_now = controller.get_gripper_qpos()
-                    verified_prim, clamped, is_complete = ProgressionGuard.verify_and_advance(
-                        candidate_primitive=candidate,
-                        eef_pos=eef_now,
-                        gripper_qpos=grip_q_now,
-                        target_xy=controller.cached_target_xy,
-                        hover_elevation=controller.ELEVATION_HOVER,
-                        grasp_elevation=controller.cached_grasp_z,
-                    )
-                    last_winner_primitive = verified_prim
-                    print(f"  >>> Next Action: [{last_winner_primitive}] (Press 'X' or Enter to execute) <<<\n")
-
-                    # Auto Execution Mode
-                    if args.auto and last_winner_primitive:
-                        print(f"[AUTO EXECUTION] Executing winner primitive: >>> {last_winner_primitive} <<< (Target: {current_target_color})...")
-                        exec_res = controller.execute_primitive(last_winner_primitive, target_color=current_target_color)
-                        print(f"[AUTO EXECUTION] Result: {exec_res}\n")
-                        device.sync_qpos(
-                            env.sim.data.qpos[env.robots[0].joint_indexes],
-                            gripper_closed=(controller.get_gripper_qpos() < 0.8),
-                        )
-                        final_grip = controller.get_gripper_qpos()
-                        final_clamped = ProgressionGuard.is_clamped(final_grip)
-                        if last_winner_primitive == "HOLD_STABLE" and final_clamped:
-                            print("\n" + "=" * 65)
-                            print(f"  [TASK COMPLETE] Object '{current_target_color.upper()}' lifted and held stable! Auto session finished.")
-                            print("=" * 65 + "\n")
+                    if job_kind == "plan":
+                        data, elapsed, q_id, inst = fut.result()
+                        try:
+                            skills = parse_skills(data, [o for o in available_objects if o in object_poses])
+                            plan = expand_plan(inst, skills, object_xy())
+                            pointer, pending_action = 0, None
+                            print(f"[Task Planning #{q_id}] VLM latency {elapsed:.2f}s")
+                            print_task_plan(plan, str(data.get("reasoning", "")))
+                            auto_trigger_pending = bool(args.auto)
+                        except PlanError as e:
+                            print(f"\n[Task Planning #{q_id}] Plan rejected: {e}")
+                            if data.get("_raw"):
+                                print(f"             Raw VLM output: {data['_raw']}")
+                            auto_trigger_pending = False
+                    else:
+                        perception, decision, actions, elapsed, q_id = fut.result()
+                        if not perception or not perception.get("visual_state"):
+                            print(f"\n[Planner Warning] Query #{q_id} returned no usable visual_state. Pausing auto-execution.")
                             auto_trigger_pending = False
                         else:
-                            time.sleep(0.5)
-                            auto_trigger_pending = True
-
+                            print_plan_banner(perception, decision, elapsed, q_id)
+                            chosen = ProgressionGuard.choose(perception.get("visual_state"), decision, actions, pointer)
+                            verified = ProgressionGuard.verify_step(
+                                plan, chosen,
+                                env.sim.data.site_xpos[site_id].copy(),
+                                controller.get_gripper_qpos(),
+                                object_xy(),
+                                controller.get_gripper_load(),
+                            )
+                            label = plan.steps[verified[1]].key if verified[0] == "step" else verified[0].upper()
+                            if args.auto:
+                                print(f"[AUTO EXECUTION] >>> {label} <<<")
+                                done = execute_action(verified)
+                                auto_trigger_pending = not done  # plan is None after REPLAN -> next trigger replans
+                                if not done:
+                                    time.sleep(0.5)
+                            else:
+                                pending_action = verified
+                                print(f"  >>> Next Action: [{label}] (Press 'X' or Enter to execute) <<<\n")
                 except Exception as e:
                     print(f"\n[Planner Error] Query failed: {e}")
-                active_future = None
+                    auto_trigger_pending = False
 
-            # 4. Manual Primitive Execution Trigger ('X' / Enter / Numpad +)
+            # 4. Manual execution trigger ('X' / Enter / Numpad +)
             if device.check_execute_trigger():
-                if last_winner_primitive is not None:
-                    print(f"\n[Manual Execution] Executing winner primitive: >>> {last_winner_primitive} <<< (Target: {current_target_color})...")
-                    exec_res = controller.execute_primitive(last_winner_primitive, target_color=current_target_color)
-                    print(f"[Manual Execution] Result: {exec_res}\n")
-                    device.sync_qpos(
-                        env.sim.data.qpos[env.robots[0].joint_indexes],
-                        gripper_closed=(controller.get_gripper_qpos() < 0.8),
-                    )
-                    last_winner_primitive = None
+                if pending_action is not None and plan is not None:
+                    execute_action(pending_action)
+                    pending_action = None
                 else:
-                    print("\n[Manual Execution] No pending winner primitive! Press 'P' to query planner first.")
+                    print("\n[Manual Execution] No pending action! Press 'P' to plan / query first.")
 
-            # 5. Plan Trigger ('P' / Numpad 5 / Auto-Trigger)
+            # 5. Plan / decision trigger ('P' / Numpad 5 / auto)
             if device.check_plan_trigger() or auto_trigger_pending:
                 auto_trigger_pending = False
-                if planner is None:
-                    print("\n[Planner] Backend is disabled (--backend none).")
-                elif active_future is not None:
-                    print("\n[Planner] A query is already running in background! Please wait for it to finish.")
+                if plan is None:
+                    submit_planning()
                 else:
-                    query_counter += 1
-                    side_arr = env.sim.render(camera_name="sideview", height=512, width=512)[::-1, :, :]
-                    top_arr = env.sim.render(camera_name="birdview", height=512, width=512)[::-1, :, :]
-                    img_side = Image.fromarray(side_arr)
-                    img_top = Image.fromarray(top_arr)
-                    eef_pos = env.sim.data.site_xpos[site_id].copy().tolist()
-                    gripper_qpos = float(env.sim.data.qpos[5])
+                    submit_decision()
 
-                    dual_path = save_dual_camera_snapshot(img_side, img_top, query_counter)
-
-                    # Ground target position
-                    target_xy = controller.cached_target_xy
-                    target_yaw = controller.cached_target_yaw
-                    if target_xy is None:
-                        top_arr_clean = env.sim.render(camera_name="birdview", height=512, width=512)[::-1, :, :]
-                        loc = controller.vision.locate_target(top_arr_clean, current_target_color)
-                        if loc is None:
-                            controller.park()
-                            top_arr_clean = env.sim.render(camera_name="birdview", height=512, width=512)[::-1, :, :]
-                            loc = controller.vision.locate_target(top_arr_clean, current_target_color)
-                        if loc is not None:
-                            target_xy = (loc[0], loc[1])
-                            target_yaw = loc[2]
-                            controller.cached_target_xy = target_xy
-                            controller.cached_target_yaw = target_yaw
-                            print(f"             [Grounding] Acquired '{current_target_color}' at X={target_xy[0]:.3f}m, Y={target_xy[1]:.3f}m, Yaw={np.degrees(target_yaw):+.1f}°")
-
-                    err_xy_mm = 0.0
-                    is_aligned = False
-                    if target_xy is not None:
-                        err_xy = float(np.linalg.norm(np.array(eef_pos[:2]) - np.array(target_xy)))
-                        err_xy_mm = err_xy * 1000.0
-                        is_aligned = (err_xy < 0.025) and (abs(eef_pos[2] - controller.ELEVATION_HOVER) < 0.040)
-
-                    instruction_text = format_instruction(current_target_color)
-                    print(f"\n[Planner #{query_counter}] Dual-camera snapshot captured (Side + Top View).")
-                    print(f"             EEF Z={eef_pos[2]:.3f}m, Gripper={gripper_qpos:.2f} | Saved: {dual_path}")
-                    if target_xy is not None:
-                        print(f"             Target [{current_target_color}]: X={target_xy[0]:.3f}m, Y={target_xy[1]:.3f}m, Yaw={np.degrees(target_yaw):+.1f}° | Planar Error: {err_xy_mm:.1f}mm (Aligned: {is_aligned})")
-                    print(f"             Instruction: '{instruction_text}'")
-                    print(f"             Submitting to {args.backend} + {args.decision_backend} in background worker...")
-
-                    def _async_query(side_im, top_im, inst, pos, grip, q_id, t_xy, e_xy, is_al):
-                        t0 = time.time()
-                        p = planner.query(side_im, top_im, inst, pos, grip, target_xy=t_xy, err_xy_mm=e_xy, is_aligned=is_al)
-                        dec_res = _run_decisions(p, pos, grip)
-                        return p, dec_res, time.time() - t0, q_id
-
-                    active_future = executor.submit(
-                        _async_query,
-                        img_side, img_top, instruction_text, eef_pos, gripper_qpos, query_counter, target_xy, err_xy_mm, is_aligned
-                    )
-
-            # 6. Custom Prompt Trigger ('T')
+            # 6. Custom instruction ('T'): new task -> replan
             if device.check_prompt_trigger():
-                if planner is None:
-                    print("\n[Planner] Backend is disabled (--backend none).")
-                elif active_future is not None:
-                    print("\n[Planner] A query is already running in background! Please wait for it to finish.")
-                else:
-                    print("\n[Custom Prompt Triggered] Enter prompt below (or press Enter for default):")
-                    custom_text = input("User Prompt > ").strip()
-                    if not custom_text:
-                        custom_text = format_instruction(current_target_color)
-
-                    low = custom_text.lower()
-                    for color_key in ["pen", "yellow", "can", "soda", "coke", "green", "blue", "red"]:
-                        if color_key in low:
-                            current_target_color = "yellow" if color_key in ["pen", "yellow"] else ("soda" if color_key in ["can", "soda", "coke"] else color_key)
-                            controller.cached_target_xy = None
-                            break
-
-                    query_counter += 1
-                    side_arr = env.sim.render(camera_name="sideview", height=512, width=512)[::-1, :, :]
-                    top_arr = env.sim.render(camera_name="birdview", height=512, width=512)[::-1, :, :]
-                    img_side = Image.fromarray(side_arr)
-                    img_top = Image.fromarray(top_arr)
-                    eef_pos = env.sim.data.site_xpos[site_id].copy().tolist()
-                    gripper_qpos = float(env.sim.data.qpos[5])
-                    dual_path = save_dual_camera_snapshot(img_side, img_top, query_counter)
-
-                    target_xy = controller.cached_target_xy
-                    target_yaw = controller.cached_target_yaw
-                    if target_xy is None:
-                        loc = controller.vision.locate_target(top_arr, current_target_color)
-                        if loc is not None:
-                            target_xy = (loc[0], loc[1])
-                            target_yaw = loc[2]
-                            controller.cached_target_xy = target_xy
-                            controller.cached_target_yaw = target_yaw
-
-                    err_xy_mm = 0.0
-                    is_aligned = False
-                    if target_xy is not None:
-                        err_xy = float(np.linalg.norm(np.array(eef_pos[:2]) - np.array(target_xy)))
-                        err_xy_mm = err_xy * 1000.0
-                        is_aligned = (err_xy < 0.025) and (abs(eef_pos[2] - controller.ELEVATION_HOVER) < 0.040)
-
-                    print(f"[Planner #{query_counter}] Querying with custom instruction: '{custom_text}'...")
-
-                    def _async_query_custom(side_im, top_im, inst, pos, grip, q_id, t_xy, e_xy, is_al):
-                        t0 = time.time()
-                        p = planner.query(side_im, top_im, inst, pos, grip, target_xy=t_xy, err_xy_mm=e_xy, is_aligned=is_al)
-                        dec_res = _run_decisions(p, pos, grip)
-                        return p, dec_res, time.time() - t0, q_id
-
-                    active_future = executor.submit(
-                        _async_query_custom,
-                        img_side, img_top, custom_text, eef_pos, gripper_qpos, query_counter, target_xy, err_xy_mm, is_aligned
-                    )
+                print("\n[Custom Prompt] Enter a task instruction (or press Enter for the default):")
+                custom_text = input("Task > ").strip()
+                instruction = custom_text or format_instruction(args.target_color)
+                plan, pointer, pending_action = None, 0, None
+                submit_planning()
 
             # 7. Mouse Perturbations & Simulation Step
             if env.viewer and getattr(env.viewer, "viewer", None):
@@ -457,6 +544,10 @@ def main():
         device.stop()
         executor.shutdown(wait=False)
         env.close()
+        if tee_logger is not None:
+            sys.stdout = tee_logger.terminal
+            sys.stderr = tee_logger.terminal
+            tee_logger.close()
         print("Robosuite interactive environment closed cleanly.")
 
 

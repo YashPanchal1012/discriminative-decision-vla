@@ -97,8 +97,8 @@
 
   <actuator>
     <motor ctrllimited="true" ctrlrange="-3.35 3.35" joint="shoulder_pan" name="torq_j1"/>
-    <motor ctrllimited="true" ctrlrange="-3.35 3.35" joint="shoulder_lift" name="torq_j2"/>
-    <motor ctrllimited="true" ctrlrange="-3.35 3.35" joint="elbow_flex" name="torq_j3"/>
+    <motor ctrllimited="true" ctrlrange="-8.0 8.0" joint="shoulder_lift" name="torq_j2"/>
+    <motor ctrllimited="true" ctrlrange="-8.0 8.0" joint="elbow_flex" name="torq_j3"/>
     <motor ctrllimited="true" ctrlrange="-3.35 3.35" joint="wrist_flex" name="torq_j4"/>
     <motor ctrllimited="true" ctrlrange="-3.35 3.35" joint="wrist_roll" name="torq_j5"/>
   </actuator>

@@ -2,7 +2,7 @@
 colab/launch_vlm.py
 
 One-command orchestrator for provisioning, setting up, and launching the
-Qwen2.5-VL-7B-Instruct server on Google Colab Pro via google-colab-cli.
+Qwen VLM server (colab/vlm_server.py) on Google Colab Pro via google-colab-cli.
 
 Usage:
   python colab/launch_vlm.py          # Starts session, installs packages, runs server & prints tunnel URL

@@ -546,10 +546,116 @@ This project implements a **Hierarchical System 1 / System 2 Architecture**:
 
 ---
 
+### Challenge 40: System 1 Echoing System 2 — Decoupling VLM Perception from Laya Decision
+- **Problem**: In the dual-system loop, Laya rarely disagreed with the VLM, so the "discriminative decision layer" added little beyond latency. The final pipeline was also narrowed to `Images → Colab Qwen VLM → Laya → Arm`, making the H2O-Lightning, OpenRouter, and local 4-bit Qwen backends dead weight.
+- **Root Cause**:
+  1. *Answer leakage*: `build_state_record()` included `VLM Proposed Sub-goal` and `current_stage` in Laya's input text. A zero-shot NLI encoder scoring criteria against a record that literally names one option will strongly favour that option, so System 1 was mostly re-reading System 2's answer.
+  2. *Inconsistent gripper semantics*: The record labelled the servo angle with ad-hoc cutoffs (`> 0.4` open, `0.1–0.4` clamped, else empty) while `config.py`/`ProgressionGuard` used `GRIPPER_CLAMP_MIN = -0.173 < q < GRIPPER_CLAMP_MAX = 0.8` as clamped. A cube held at `q ≈ 0.6` was described to Laya as "OPEN", and a firm pen grasp at `q ≈ -0.170` as "CLOSED EMPTY".
+  3. *Stale criteria*: Laya's primitive criteria quoted hover at 0.95–1.00 m and grasp at ~0.83 m, while the calibrated controller uses hover 0.960 m and grasp 0.855–0.887 m.
+- **Fix Applied**:
+  - Re-scoped System 2 to **perception only**: the VLM prompt (`PERCEPTION_SYSTEM_PROMPT` in [`vlm_planner_engine.py`](file:///c:/MyFiles/UMN%20Notes/CSCI%205551/discriminative-decision-vla/src/planning/vlm_planner_engine.py), mirrored in [`colab/vlm_server.py`](file:///c:/MyFiles/UMN%20Notes/CSCI%205551/discriminative-decision-vla/colab/vlm_server.py) `/plan`) now returns only `reasoning` + `visual_state` (`gripper_status`, `arm_relation_to_object`, `object_grasped`, `object_on_table`) with object-generic wording for the pen and can. No action, stage, or completion fields.
+  - Laya now decides from VLM perception + measured telemetry (EEF Z, servo angle, planar error to target), with no VLM action hint. Gripper labels and criteria are generated from `CONFIG` so they cannot drift from the controller.
+  - Added a deterministic rule fallback (`ProgressionGuard.rule_based_primitive`) over `visual_state`, used when Laya is unavailable, errors, or falls below `SYS1_CONFIDENCE_THRESHOLD = 0.45`. The physical telemetry guard still runs afterwards.
+  - Removed `h2o_decision_client.py`, the OpenRouter and local-Qwen backends, and the matching CLI flags. `--backend` is now `colab` (default), `gemini`, or `none`.
+- **Results**: Offline checks pass: the parser normalizes legacy `cube_*` keys and truncated JSON without inventing a decision; servo angles 1.5 / 0.6 / -0.170 / -0.175 map to OPEN / CLAMPED / CLAMPED / CLOSED EMPTY; the rule table maps all six canonical perception states correctly; arbitration falls back correctly on low confidence, error, and missing Laya. Closed-loop simulation with live Colab + Laya is still to be measured, in particular how often the rule fallback fires now that Laya can no longer lean on the VLM's suggestion.
+
+---
+
+### Challenge 41: Overhead Grounding X-Axis Mirrored About the Camera Center
+- **Problem**: With accurate HSV detection, every grasp in a headless pick test closed on empty air (servo $q = -0.175$) even though the controller reported only 2–7 mm planar error at hover.
+- **Root Cause**: An uncommitted edit changed `pixel_to_table_coords` from `world_x = cam_x + (v_c / f)·ΔZ` to `cam_x − (v_c / f)·ΔZ`. Frames are already flipped vertically on capture (`render(...)[::-1]`), so the original `+` was correct. The `−` mirrored X about the camera center ($X = -0.2$ m): $\hat{x} = -0.4 - x_{\text{true}}$. Y was unaffected. The planar-error check could not catch this because it compares the EEF with the *estimated* target, which was itself wrong.
+- **Fix Applied**: Restored `+` in [`primitive_controller.py`](file:///c:/MyFiles/UMN%20Notes/CSCI%205551/discriminative-decision-vla/src/controllers/primitive_controller.py), with a comment explaining the dependence on the capture flip.
+- **Results**: Grounding error vs. simulator ground truth (used only in the offline test) dropped from 22–158 mm to **0.8–5.5 mm** across 15 objects over 3 seeds.
+- **Guideline**: Validate perception against ground truth in an offline harness whenever the projection math changes; closed-loop "error to target" metrics are blind to a wrong target.
+
+---
+
+### Challenge 42: Regression of Challenge 21 — Random Cube Yaw vs. 55.2 mm Jaw Aperture (resolved in Challenge 45)
+- **Problem**: After fixing Challenge 41, cube grasps still failed at every tested grasp height (0.845–0.887 m). The arm often stalled 15–30 mm above its target height, and one cube was knocked off the table.
+- **Root Cause**:
+  1. *Yaw*: `MultiObjectLift` samples `rotation=(-π, π)` (needed for the oriented-pen work), which re-introduces Challenge 21: a 40 mm cube's diagonal (56.6 mm) exceeds the 55.2 mm aperture. HSV grounding reported yaw = 0 for all square contours, so jaws often came down across corners.
+  2. *Fixed-jaw contact (open)*: Contact instrumentation shows that by the end of DESCEND the fixed-jaw body (`gripper0_right_right_gripper`) is already touching the cube, blocking further descent. On close, the moving jaw shoves the cube ~24 mm sideways instead of clamping it. A baseline run on the last commit (separate worktree) lifted the cube in only ~1/6 trials, so pick reliability was already weak before the current uncommitted gripper-physics edits (actuator `kp` 500→800, force limit 3.35→8 N, friction, arm torque limits).
+- **Fix Applied (yaw)**: `detect_color_centroid` now estimates cube face yaw from `minAreaRect`, wrapped to $(-45°, 45°]$ (a square is symmetric modulo 90°), and passes it to the existing line-symmetry oriented IK so the jaws clamp across faces. Cylinders keep yaw = 0.
+- **Results**: Estimated cube yaw matches ground truth in sign and to within ~10° (coarse because cubes are only ~20 px wide), well inside the ~30° tolerance where $40(\cos φ + \sin φ) < 55.2$ mm. Grasp success was still 0/20 across the height sweep at this point; the remaining causes are diagnosed and fixed in Challenge 45.
+
+---
+
+### Challenge 43: Generalizing Beyond Six Fixed Primitives to Multi-Task Instructions
+- **Problem**: The six pick-and-lift primitives (`APPROACH_PRE_GRASP` … `RECOVERY_REOPEN`) and their fixed Laya criteria made tasks like "move the red cube close to the blue cube" impossible to express, while keeping Laya as the decision layer was a project requirement.
+- **Root Cause**: Laya was not the limitation, because its `choice` question takes arbitrary option sets per call. The limits were the hard-coded criteria dict and a controller with six un-parameterized methods.
+- **Fix Applied**: Introduced a plan/skill layer ([`src/planning/task_plan.py`](file:///c:/MyFiles/UMN%20Notes/CSCI%205551/discriminative-decision-vla/src/planning/task_plan.py)):
+  - **System 2 plans once** (and replans on `REPLAN` or failure): the VLM maps instruction + views to skills with object arguments, `PICK(obj)` and `PLACE(obj, reference, relation)` with relations `near`, `left_of`, `right_of`, `in_front_of`, `behind`. `parse_skills` validates the plan (known objects, one held object at a time, PLACE only after PICK of the same object).
+  - **Skills expand to executable steps**: PICK → APPROACH, DESCEND, GRASP, LIFT; PLACE → TRANSPORT, LOWER, RELEASE; then DONE. Placement points are computed geometrically from grounded positions: center distance = half-extent(ref) + half-extent(obj) + 25 mm gap along the relation direction ("near" uses the side facing the object). Points are clamped to a reliable reach region, and near-collisions with other objects produce a warning.
+  - **Relations are robot-egocentric**: left = +Y, "in front of" = toward the robot. This deliberately differs from the overhead-image convention of Challenge 30 (image-left = −Y), so the meaning does not depend on how the camera is mounted.
+  - **Laya options are generated per cycle** from the plan: previous step (redo), current step, next step, `RECOVER`, `REPLAN`, each described by its precondition.
+  - **New controller skills**: `transport_to` rises to `ELEVATION_CARRY = 0.990` m so held objects clear the 7 cm can, `lower_to_place`, and `release_object`, which opens, parks, and re-locates the object in the overhead view to verify placement within `PLACE_TOLERANCE_M = 30` mm. No simulator ground truth is used.
+  - The **progression guard** now applies telemetry preconditions per step kind (e.g. no TRANSPORT unless clamped and lifted; LOWER requires alignment above the placement point).
+  - The Colab server's `/plan` endpoint was replaced by a generic `/generate` (images + prompt → text), so all prompts live client-side.
+- **Results**: Offline tests pass for plan validation (7 malformed-plan cases rejected with specific reasons), expansion order, placement direction for all five relations, reach clamping, option windows, and six guard transitions. End-to-end pick-and-place is blocked by Challenge 42.
+
+---
+
+### Challenge 44: Zero-Shot Laya Cannot Separate Fine-Grained Multi-Attribute States
+- **Problem**: With plan-generated options, Laya chose the correct step in only **2/10** synthetic pick-and-place states (perfect perception and telemetry), never exceeding the 0.45 confidence threshold (max 0.42). Errors were mostly off-by-one (e.g. hovering → `GRASP` instead of `DESCEND`), and latency rose to ~500 ms per decision (vs. ~105–135 ms in Challenge 4) because of longer criteria and more options.
+- **Root Cause**: Adjacent steps differ by one or two attributes (height band × aligned/not × clamped/open). A zero-shot NLI encoder scores lexical overlap and does not reliably evaluate conjunctions of attributes, particularly numeric ones (Z in metres, error in mm). This is the same limitation seen in Challenge 29.
+- **Approaches Tried** (same 10 states):
+  | Variant | Correct | Max conf |
+  |---|---|---|
+  | Action keys + numeric criteria (baseline) | 2/10 | 0.42 |
+  | Neutral keys (`OPTION_A`…) | 4/10 | 0.46 |
+  | State-describing keys + "match the current state" instructions | 4/10 | 0.54 |
+  | Numbers pre-digested into words ("HOVER LEVEL", "DIRECTLY ABOVE") + matching numberless criteria, neutral keys | 5/10 | 0.47 |
+- **Status / Next Step**: The system currently runs on the conservative rule fallback (recover on visible failure, otherwise follow the plan pointer) plus the telemetry guard. `laya 0.4.34` ships a fine-tuning API (`laya.train.finetune`, JSONL `{state, questions, expected}` rows, option-order shuffling, post-hoc temperature calibration). Synthetic state records with known labels can be generated from the plan templates, which makes domain fine-tuning the most promising way to make Laya's decisions reliable.
+
+---
+
+### Challenge 45: Asymmetric Swing-Jaw Gripper — From 0% to ~88% Pick-and-Lift
+- **Problem**: Even with correct grounding (Ch. 41) and cube yaw alignment (Ch. 42), cube grasps failed 0/20. Diagnosis needed to separate perception, kinematics, gripper geometry, and contact physics.
+- **Root Causes** (each confirmed by instrumentation, not inferred):
+  1. *Asymmetric jaws*: Vertex slicing of the meshes showed the fixed jaw's inner face only 24–28 mm from `grip_site`, while the open moving jaw swings completely clear. With the cube centered on the site, the fixed jaw had ~4 mm clearance; any 3–5 mm targeting or 10° yaw error landed it on the cube top (contact `cube↔right_gripper` at end of DESCEND).
+  2. *Swing-jaw sweep*: The moving jaw is a hinge, not a parallel slide. From fully open (1.745 rad) it sweeps down over the cube's top edge, so the jaws met above the cube (servo closing to −0.17 = empty).
+  3. *Top-edge wedge contact*: Even when both jaws clamped, contacts sat on the top 0–8 mm of the cube with normals tilted ~17–20° upward (nz ≈ +0.3), and squeeze forces reached ~100 N. Each squeeze also pushed the cube down, so it slipped during lift (the "watermelon seed" of Ch. 26, worsened by an uncommitted gripper force-limit increase from 3.35 to 8 N·m).
+  4. *Regressions in uncommitted edits*: IK pitch target changed from the tuned 1.70 rad (Ch. 25 overhand cradle) to π/2, and grasp height from 0.875 to 0.887 m.
+  5. *Soft-contact creep*: Under the default solver, held cubes crept out of an otherwise good clamp, so outcomes flipped between near-identical trials.
+- **Fix Applied**:
+  - `GRASP_JAW_OFFSET_M = 4 mm`: the grip-site target is shifted away from the fixed jaw along the jaw axis read from the IK solution (`jaw_axis_xy`), so it follows wrist roll. DESCEND corrections track the shifted site, not the object center.
+  - `GRASP_PRESHAPE_CLOSE_STEPS = 5`: before descent, the moving jaw is partly closed to ~0.785 rad and held (gripper command 0), so it comes down beside the object and the final close only travels a few degrees onto the side face.
+  - `IK_PITCH_TARGET_RAD = 1.70` (restored), `ELEVATION_GRASP_CUBE = 0.874` m, `ELEVATION_GRASP_PEN = 0.874` m. The old 0.855 m drove the fixed jaw tip (73.5 mm below the site) into the table.
+  - Gripper force limit restored to the STS3215's 3.35 N·m (8 N·m never helped). `noslip_iterations="5"` added to robosuite `base.xml`.
+  - Grasp detection now uses **servo load** instead of angle (`is_holding()`): the pen lets the jaws close to −0.170 rad vs. −0.175 rad empty, which is indistinguishable, but load reads 2.2 (pen) / 3.35 (cube, can) vs. 0.02 N·m empty. This feeds the controller, the progression guard, and Laya's state record, and transfers to the real servo's load reading.
+- **Results** (random scenes; see Ch. 46):
+  | Stage | Cubes | Can | Pen |
+  |---|---|---|---|
+  | Before | 0/20 | – | 1/8 |
+  | Offset + pitch 1.70 + z 0.877 | 11/24 | 8/8 | 1/8 |
+  | + pre-shape, noslip, z 0.874, pen z 0.874 (final) | **21/24** | **7/8** | **7/8** |
+  Sweeps that failed and are recorded for completeness: grasp height alone (0/20), gripper `kp`/force-limit alone (1/24), pitch 1.75–1.82 (not better on fresh scenes), lowering `impratio` to 10 (2/16; robosuite `base.xml` already sets elliptic cones with `impratio=20`).
+- **Open**: full pick-and-place succeeded in 1/8 random scenes. Failures were 3 descents blocked by ~2.5 cm (pre-shaped jaw or neighbour contact), 2 objects lost during TRANSPORT/LOWER, 1 placement 40 mm off after RELEASE, and 1 pen miss. The next pass should cover contact-triggered lowering (stop on load/height change instead of a fixed release height), slower transport, obstacle-aware choice of grasp orientation (a cube has two valid jaw axes), and release without disturbing the object.
+
+---
+
+### Challenge 46: Unseeded Scene Sampling Made "Seeded" Experiments Unrepeatable
+- **Problem**: The same "seed" produced different outcomes across runs (e.g. a grasp that lifted in one sweep slipped in the next), which made paired parameter comparisons unreliable.
+- **Root Cause**: robosuite's `UniformRandomSampler` defaults to `rng = np.random.default_rng()`, an unseeded generator, so `np.random.seed()` in test scripts had no effect on object placement. Every trial was a fresh random scene.
+- **Fix Applied**: `MultiObjectLift(placement_seed=...)` now passes a seeded generator to the sampler; verified identical layouts across runs.
+- **Impact on earlier numbers**: Results in Ch. 41–45 are valid as independent random-scene samples (arguably a fairer held-out test), but small paired differences between configurations (±1–2 of 12–16) are within noise. Future comparisons should use `placement_seed` with paired scenes and ≥16 trials.
+
+---
+
 ## 3. Summary of Created & Modified Files
 
 | File | Status | Description |
 |---|---|---|
+| [`src/controllers/primitive_controller.py`](file:///c:/MyFiles/UMN%20Notes/CSCI%205551/discriminative-decision-vla/src/controllers/primitive_controller.py) | **Modified** | Jaw-axis grasp offset, moving-jaw pre-shape, configurable IK pitch, load-based `is_holding()`, cube face-yaw estimation, grounding X-sign fix, TRANSPORT/LOWER/RELEASE skills. |
+| [`robosuite/robosuite/models/assets/base.xml`](file:///c:/MyFiles/UMN%20Notes/CSCI%205551/discriminative-decision-vla/robosuite/robosuite/models/assets/base.xml) | **Modified** | `noslip_iterations="5"` to stop soft-contact grasp creep. |
+| [`src/environments/multi_object_lift.py`](file:///c:/MyFiles/UMN%20Notes/CSCI%205551/discriminative-decision-vla/src/environments/multi_object_lift.py) | **Modified** | `placement_seed` for reproducible scenes. |
+| [`src/planning/task_plan.py`](file:///c:/MyFiles/UMN%20Notes/CSCI%205551/discriminative-decision-vla/src/planning/task_plan.py) | **Created** | Object catalog, skill validation, plan expansion, placement geometry, per-cycle Laya option generation, VLM task-planning prompt. |
+| [`src/so101_interactive_planner.py`](file:///c:/MyFiles/UMN%20Notes/CSCI%205551/discriminative-decision-vla/src/so101_interactive_planner.py) | **Rewritten (session loop)** | Plan-driven loop: plan once, perceive → Laya → guard → execute per step, RECOVER/REPLAN handling; reset now clears target caches. |
+| [`colab/vlm_server.py`](file:///c:/MyFiles/UMN%20Notes/CSCI%205551/discriminative-decision-vla/colab/vlm_server.py) | **Modified** | `/plan` replaced by generic `/generate` (images + prompt → text). |
+| [`src/planning/state_record.py`](file:///c:/MyFiles/UMN%20Notes/CSCI%205551/discriminative-decision-vla/src/planning/state_record.py) | **Created** | Laya input record built from VLM perception + telemetry only (no VLM action hint); config-derived gripper labels and primitive criteria. |
+| [`src/planning/vlm_planner_engine.py`](file:///c:/MyFiles/UMN%20Notes/CSCI%205551/discriminative-decision-vla/src/planning/vlm_planner_engine.py) | **Rewritten** | Perception-only System 2 with Colab and Gemini backends; OpenRouter and local Qwen removed. |
+| [`src/planning/progression_guard.py`](file:///c:/MyFiles/UMN%20Notes/CSCI%205551/discriminative-decision-vla/src/planning/progression_guard.py) | **Modified** | Laya-first decision with rule-table fallback over VLM `visual_state`. |
+| `src/planning/h2o_decision_client.py` | **Removed** | H2O-Lightning System 1 client retired; Laya is the sole decision layer. |
 | [`colab/vlm_server.py`](file:///c:/MyFiles/UMN%20Notes/CSCI%205551/discriminative-decision-vla/colab/vlm_server.py) | **Created** | FastAPI server hosting Qwen2.5-VL-7B-Instruct in bfloat16 on NVIDIA L4 GPU with automated Cloudflare tunnel. |
 | [`src/planning/colab_vlm_client.py`](file:///c:/MyFiles/UMN%20Notes/CSCI%205551/discriminative-decision-vla/src/planning/colab_vlm_client.py) | **Created** | Client connector for querying remote Colab VLM server for 2D visual grounding and System 2 dual-view planning. |
 | [`src/test_rt2_generalization.py`](file:///c:/MyFiles/UMN%20Notes/CSCI%205551/discriminative-decision-vla/src/test_rt2_generalization.py) | **Created** | Full RT-2 generalization benchmark suite testing semantic attribute grounding, negation, and spatial relations with dual-camera VLM perception. |

@@ -1,13 +1,13 @@
 """
 colab/vlm_server.py
 
-FastAPI server hosting Qwen/Qwen2.5-VL-7B-Instruct on an NVIDIA L4 GPU.
+FastAPI server hosting a Qwen VLM (VLM_MODEL_ID, default Qwen/Qwen3-VL-8B-Instruct) on a Colab GPU.
 Designed for execution on Google Colab Pro instances via google-colab-cli.
 
 Endpoints:
 - GET  /health   -> GPU memory allocation and model loading status
 - POST /ground   -> Zero-shot visual grounding from raw 512x512 overhead frames
-- POST /plan     -> Multimodal System 2 reasoning over dual camera streams
+- POST /generate -> Generic images + prompt -> text (used for scene perception and task planning)
 
 Automated Cloudflare Tunnel:
 When started with --tunnel, launches cloudflared and writes the public HTTPS URL
@@ -37,7 +37,7 @@ from transformers import AutoProcessor, AutoModelForImageTextToText
 from qwen_vl_utils import process_vision_info
 
 # Initialize FastAPI
-app = FastAPI(title="SO-101 VLA Qwen3-VL-8B Server", version="1.0.0")
+app = FastAPI(title="SO-101 VLA Qwen VLM Server", version="1.0.0")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -97,13 +97,12 @@ class GroundRequest(BaseModel):
     max_new_tokens: int = 256
 
 
-class PlanRequest(BaseModel):
-    overhead_image_base64: str
-    side_image_base64: str
-    task_instruction: str
-    telemetry: Optional[Dict[str, Any]] = None
-    temperature: float = 0.2
-    max_new_tokens: int = 512
+class GenerateRequest(BaseModel):
+    images_base64: List[str]
+    prompt: str
+    image_labels: List[str] = []   # optional caption placed before each image
+    temperature: float = 0.0
+    max_new_tokens: int = 768
 
 
 def decode_base64_image(b64_str: str) -> Image.Image:
@@ -245,50 +244,31 @@ def ground_target(req: GroundRequest):
     }
 
 
-@app.post("/plan")
-def plan_system2(req: PlanRequest):
+@app.post("/generate")
+def generate(req: GenerateRequest):
+    """
+    Generic multimodal generation: images (in order) + prompt -> raw text.
+    All prompts (scene perception, task planning) are composed client-side in
+    src/planning/vlm_planner_engine.py so there is a single source of truth.
+    """
     if model is None or processor is None:
         raise HTTPException(status_code=503, detail="Model is still initializing")
+    if not req.images_base64:
+        raise HTTPException(status_code=400, detail="images_base64 must contain at least one image")
 
     t0 = time.time()
     try:
-        img_top = decode_base64_image(req.overhead_image_base64)
-        img_side = decode_base64_image(req.side_image_base64)
+        images = [decode_base64_image(b) for b in req.images_base64]
     except Exception as e:
         raise HTTPException(status_code=400, detail=f"Invalid image input: {e}")
 
-    telemetry_str = json.dumps(req.telemetry or {}, indent=2)
-    prompt = (
-        f"You are System 2 in a decoupled Vision-Language-Action robot manipulation pipeline.\n"
-        f"Task Instruction: \"{req.task_instruction}\"\n"
-        f"Current Robot Telemetry:\n{telemetry_str}\n\n"
-        f"Analyze Image 1 (Overhead Birdview) and Image 2 (Side-Angle View).\n"
-        f"Evaluate end-effector elevation, planar centering, and object state.\n"
-        f"Output strictly valid JSON with this schema:\n"
-        f"```json\n"
-        f"{{\n"
-        f"  \"reasoning\": \"Chain-of-thought analysis of clearances and task stage\",\n"
-        f"  \"current_stage\": \"INITIAL | APPROACHING | DESCENDING | GRASPING | LIFTING | COMPLETED\",\n"
-        f"  \"next_subgoal_intent\": \"APPROACH_PRE_GRASP | DESCEND_TO_OBJECT | GRASP_OBJECT | LIFT_OBJECT | HOLD_STABLE | RECOVERY_REOPEN\",\n"
-        f"  \"is_task_complete\": false,\n"
-        f"  \"eef_elevation_z\": 0.960,\n"
-        f"  \"gripper_aperture\": 1.745,\n"
-        f"  \"planar_error_mm\": 1.8,\n"
-        f"  \"serialized_record\": \"=== ROBOT & SCENE PERCEPTION RECORD ===\\n...\"\n"
-        f"}}\n"
-        f"```"
-    )
-
-    messages = [
-        {
-            "role": "user",
-            "content": [
-                {"type": "image", "image": img_top},
-                {"type": "image", "image": img_side},
-                {"type": "text", "text": prompt},
-            ],
-        }
-    ]
+    content = []
+    for i, img in enumerate(images):
+        if i < len(req.image_labels):
+            content.append({"type": "text", "text": req.image_labels[i]})
+        content.append({"type": "image", "image": img})
+    content.append({"type": "text", "text": req.prompt})
+    messages = [{"role": "user", "content": content}]
 
     text = processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
     image_inputs, video_inputs = process_vision_info(messages)
@@ -300,13 +280,14 @@ def plan_system2(req: PlanRequest):
         return_tensors="pt",
     ).to(device)
 
+    gen_kwargs = {"max_new_tokens": req.max_new_tokens}
+    if req.temperature >= 0.01:
+        gen_kwargs.update(do_sample=True, temperature=req.temperature)
+    else:
+        gen_kwargs.update(do_sample=False)
+
     with torch.no_grad():
-        generated_ids = model.generate(
-            **inputs,
-            max_new_tokens=req.max_new_tokens,
-            temperature=req.temperature,
-            do_sample=False if req.temperature < 0.01 else True,
-        )
+        generated_ids = model.generate(**inputs, **gen_kwargs)
 
     generated_ids_trimmed = [
         out_ids[len(in_ids) :] for in_ids, out_ids in zip(inputs.input_ids, generated_ids)
@@ -315,36 +296,9 @@ def plan_system2(req: PlanRequest):
         generated_ids_trimmed, skip_special_tokens=True, clean_up_tokenization_spaces=False
     )[0]
 
-    plan_data = None
-    json_match = re.search(r"```json\s*(\{.*?\})\s*```", output_text, re.DOTALL)
-    if json_match:
-        try:
-            plan_data = json.loads(json_match.group(1))
-        except Exception:
-            pass
-
-    if not plan_data:
-        brace_match = re.search(r"(\{.*\})", output_text, re.DOTALL)
-        if brace_match:
-            try:
-                plan_data = json.loads(brace_match.group(1))
-            except Exception:
-                pass
-
-    if plan_data:
-        if "next_subgoal_intent" not in plan_data and "proposed_subgoal" in plan_data:
-            plan_data["next_subgoal_intent"] = plan_data["proposed_subgoal"]
-        if "proposed_subgoal" not in plan_data and "next_subgoal_intent" in plan_data:
-            plan_data["proposed_subgoal"] = plan_data["next_subgoal_intent"]
-        if "current_stage" not in plan_data and "manipulation_stage" in plan_data:
-            plan_data["current_stage"] = plan_data["manipulation_stage"]
-        if "is_task_complete" not in plan_data:
-            plan_data["is_task_complete"] = False
-
     return {
-        "success": True if plan_data else False,
-        "plan": plan_data,
-        "raw_output": output_text,
+        "success": True,
+        "text": output_text,
         "inference_time_ms": round((time.time() - t0) * 1000, 2),
     }
 

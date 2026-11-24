@@ -112,9 +112,9 @@ class SO101InteractiveKeyboard:
             self.pending_target = "green"
         elif norm_key == "3":
             self.pending_target = "blue"
-        elif norm_key in ("4", "y"):
+        elif norm_key in ("4",):
             self.pending_target = "yellow"
-        elif norm_key in ("5", "c"):
+        elif norm_key in ("5",):
             self.pending_target = "soda"
         else:
             self._pressed_keys.add(norm_key)

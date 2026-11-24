@@ -1,179 +1,217 @@
 """
 src/planning/progression_guard.py
 
-Physical verification, confidence arbitration, and state progression logic for VLA execution.
-Guarantees that:
-  1. System 1 (ModernBERT) and System 2 (VLM) subgoals are arbitrated via calibrated confidence.
-  2. Physical preconditions (distance, elevation, true clamp force) prevent stage skipping.
-  3. Visual reporting banners clearly display the reasoning breakdown and probability distributions.
+Decision selection and physical verification for plan-driven VLA execution:
+  1. choose(): Laya (System 1) picks among the plan-generated options (redo previous step,
+     current step, next step, RECOVER, REPLAN). If Laya is unavailable, fails, or is below the
+     confidence threshold, a conservative rule over the VLM visual_state decides instead.
+  2. verify_step(): physical telemetry preconditions for the chosen step prevent stage skipping
+     and loops (e.g. no DESCEND unless aligned above the object; no TRANSPORT unless clamped).
+  3. print_plan_banner(): shows VLM perception and Laya's probability distribution.
+
+Actions are tuples: ("step", index) | ("recover", -1) | ("replan", -1).
 """
 
-from typing import Optional, Any, Tuple, List, Dict
+from typing import Optional, Any, Tuple, Dict
 import numpy as np
+
+try:
+    from config import CONFIG
+except ImportError:
+    from src.config import CONFIG
+
+try:
+    from .task_plan import TaskPlan, OBJECT_CATALOG
+except ImportError:
+    from task_plan import TaskPlan, OBJECT_CATALOG
+
+Action = Tuple[str, int]
 
 
 class ProgressionGuard:
-    """
-    Guards execution against perceptual loops and false completion by verifying
-    physical proprioceptive telemetry before advancing manipulation primitives.
-    """
+    """Chooses the next action and checks it against proprioceptive telemetry before execution."""
 
-    CONFIDENCE_THRESHOLD: float = 0.45
-    CLAMP_LOWER_BOUND: float = -0.173
-    CLAMP_UPPER_BOUND: float = 0.800
-    ALIGN_TOLERANCE_M: float = 0.035
-    LIFT_THRESHOLD_Z: float = 0.915
+    CONFIDENCE_THRESHOLD: float = CONFIG.SYS1_CONFIDENCE_THRESHOLD
+    CLAMP_LOWER_BOUND: float = CONFIG.GRIPPER_CLAMP_MIN
+    CLAMP_UPPER_BOUND: float = CONFIG.GRIPPER_CLAMP_MAX
+    ALIGN_TOLERANCE_M: float = CONFIG.ALIGN_TOLERANCE_M
+    LIFT_THRESHOLD_Z: float = CONFIG.ELEVATION_LIFT_MIN
 
     @classmethod
-    def is_clamped(cls, gripper_qpos: float) -> bool:
-        """True physical grasp check: jaws clamped on an object (not fully open ~1.745 and not fully closed empty <= -0.174)."""
+    def is_clamped(cls, gripper_qpos: float, gripper_load: Optional[float] = None) -> bool:
+        """
+        Holding check. Prefer servo load when available (thin objects like the pen let the jaws close to
+        within ~5 mrad of the empty-closed angle); fall back to the angle band otherwise.
+        """
+        if gripper_load is not None:
+            return abs(gripper_load) >= CONFIG.GRIPPER_HOLD_LOAD_MIN and gripper_qpos < CONFIG.GRIPPER_OPEN_THRESHOLD
         return cls.CLAMP_LOWER_BOUND < gripper_qpos < cls.CLAMP_UPPER_BOUND
 
-    @classmethod
-    def arbitrate(cls, vlm_intent: Optional[str], decision_res: Optional[Any]) -> str:
-        """
-        Arbitrates between deliberate System 2 VLM intent and fast System 1 ModernBERT decision.
-        System 1 overrides VLM only when its calibrated confidence meets or exceeds the threshold.
-        """
-        sys1_choice = None
-        sys1_conf = 0.0
+    @staticmethod
+    def is_open(gripper_qpos: float) -> bool:
+        return gripper_qpos >= CONFIG.GRIPPER_OPEN_THRESHOLD
 
-        if isinstance(decision_res, dict):
-            sys1_choice = decision_res.get("choice")
-            sys1_conf = decision_res.get("confidence", 0.0)
-        elif isinstance(decision_res, list) and len(decision_res) > 0 and decision_res[0]:
-            sys1_choice = decision_res[0].get("choice")
-            sys1_conf = decision_res[0].get("confidence", 0.0)
+    # --------------------------------------------------------------------------
+    # 1. Decision: Laya first, conservative rule fallback
+    # --------------------------------------------------------------------------
 
-        if sys1_choice and sys1_conf >= cls.CONFIDENCE_THRESHOLD:
-            print(f"  [Arbitration] System 1 Confident ({sys1_conf:.1%}) -> Selecting >>> {sys1_choice} <<<")
-            return sys1_choice
-        elif vlm_intent:
-            if sys1_choice:
-                print(f"  [Arbitration] System 1 Low Confidence ({sys1_conf:.1%}) -> Following VLM Intent: >>> {vlm_intent} <<<")
-            else:
-                print(f"  [Arbitration] Following VLM Intent: >>> {vlm_intent} <<<")
-            return vlm_intent
-        else:
-            return sys1_choice or "APPROACH_PRE_GRASP"
+    @staticmethod
+    def rule_fallback(visual_state: Optional[Dict[str, Any]], pointer: int) -> Action:
+        """Used when Laya can't decide: recover on visible failure, otherwise follow the plan pointer."""
+        vs = visual_state or {}
+        gripper = str(vs.get("gripper_status", "")).upper()
+        relation = str(vs.get("arm_relation_to_object", "")).upper()
+        grasped = bool(vs.get("object_grasped", False))
+        if relation == "MISSED_OBJECT" or (gripper == "CLOSED" and not grasped):
+            return ("recover", -1)
+        return ("step", pointer)
 
     @classmethod
-    def verify_and_advance(
+    def choose(
         cls,
-        candidate_primitive: str,
+        visual_state: Optional[Dict[str, Any]],
+        decision_res: Optional[Dict[str, Any]],
+        actions: Dict[str, Action],
+        pointer: int,
+    ) -> Action:
+        if isinstance(decision_res, dict) and decision_res.get("success") and decision_res.get("choice") in actions:
+            choice = decision_res["choice"]
+            conf = decision_res.get("confidence", 0.0)
+            if conf >= cls.CONFIDENCE_THRESHOLD:
+                print(f"  [Decision] Laya confident ({conf:.1%}) -> >>> {choice} <<<")
+                return actions[choice]
+            fallback = cls.rule_fallback(visual_state, pointer)
+            print(f"  [Decision] Laya low confidence ({conf:.1%} for {choice}) -> rule fallback {fallback}")
+            return fallback
+        fallback = cls.rule_fallback(visual_state, pointer)
+        print(f"  [Decision] Laya unavailable -> rule fallback {fallback}")
+        return fallback
+
+    # --------------------------------------------------------------------------
+    # 2. Physical verification of the chosen step
+    # --------------------------------------------------------------------------
+
+    @staticmethod
+    def _sibling(plan: TaskPlan, idx: int, kind: str) -> Optional[int]:
+        """Index of the nearest step of `kind` at or before idx for the same object."""
+        obj = plan.steps[idx].obj
+        for j in range(idx, -1, -1):
+            if plan.steps[j].kind == kind and plan.steps[j].obj == obj:
+                return j
+        return None
+
+    @classmethod
+    def verify_step(
+        cls,
+        plan: TaskPlan,
+        action: Action,
         eef_pos: np.ndarray,
         gripper_qpos: float,
-        target_xy: Optional[Tuple[float, float]],
-        hover_elevation: float = 0.960,
-        grasp_elevation: float = 0.875,
-    ) -> Tuple[str, bool, bool]:
+        object_xy: Dict[str, Tuple[float, float]],
+        gripper_load: Optional[float] = None,
+    ) -> Action:
         """
-        Applies physical telemetry sanity checks to candidate primitive:
-          - Prevents descending/grasping/lifting when arm is unaligned.
-          - Advances primitives forward when physical prerequisites are satisfied.
-        
-        Returns:
-          (verified_primitive, is_clamped, is_task_complete)
+        Applies telemetry preconditions to the chosen action. May move the step back (unmet
+        precondition), forward (already satisfied: prevents perceptual loops), or to RECOVER.
         """
-        planar_err_m = (
-            float(np.linalg.norm(eef_pos[:2] - np.array(target_xy)))
-            if target_xy is not None
-            else 999.0
-        )
-        clamped = cls.is_clamped(gripper_qpos)
-        verified = candidate_primitive
+        if action[0] != "step":
+            return action
+        idx = action[1]
+        st = plan.steps[idx]
+        z = float(eef_pos[2])
+        clamped = cls.is_clamped(gripper_qpos, gripper_load)
+        opened = cls.is_open(gripper_qpos)
 
-        # 1. Stage Sanity Check: Arm must be planar aligned and near hover elevation before descent/grasp/lift
-        if planar_err_m >= cls.ALIGN_TOLERANCE_M or eef_pos[2] > (hover_elevation + 0.050):
-            if verified in ["DESCEND_TO_OBJECT", "GRASP_OBJECT", "LIFT_OBJECT", "HOLD_STABLE"]:
-                print(
-                    f"  [Progression Guard] Arm is unaligned (planar err={planar_err_m*1000:.1f}mm, Z={eef_pos[2]:.3f}m). "
-                    f"Forcing >>> APPROACH_PRE_GRASP <<<"
-                )
-                verified = "APPROACH_PRE_GRASP"
+        def err_to(xy) -> float:
+            return float(np.linalg.norm(np.asarray(eef_pos[:2]) - np.asarray(xy))) if xy is not None else 999.0
 
-        # 2. Stage Progression Advancement
-        if (
-            verified == "APPROACH_PRE_GRASP"
-            and planar_err_m < 0.025
-            and abs(eef_pos[2] - hover_elevation) < 0.040
-            and gripper_qpos > 0.8
-        ):
-            print(
-                f"  [Progression Guard] Arm is already hovering above target ({planar_err_m*1000:.1f}mm error). "
-                f"Advancing >>> DESCEND_TO_OBJECT <<<"
-            )
-            verified = "DESCEND_TO_OBJECT"
+        def go(kind: str, why: str) -> Action:
+            j = cls._sibling(plan, idx, kind)
+            if j is None:
+                return ("step", idx)
+            print(f"  [Progression Guard] {why} -> >>> {plan.steps[j].key} <<<")
+            return ("step", j)
 
-        elif (
-            verified == "DESCEND_TO_OBJECT"
-            and eef_pos[2] <= (grasp_elevation + 0.065)
-            and gripper_qpos > 0.8
-        ):
-            print(
-                f"  [Progression Guard] Arm is lowered at grasp elevation Z={eef_pos[2]:.3f}m. "
-                f"Advancing >>> GRASP_OBJECT <<<"
-            )
-            verified = "GRASP_OBJECT"
+        def recover(why: str) -> Action:
+            print(f"  [Progression Guard] {why} -> >>> RECOVER <<<")
+            return ("recover", -1)
 
-        elif verified == "GRASP_OBJECT" and clamped:
-            print(
-                f"  [Progression Guard] Object clamped in jaws (servo={gripper_qpos:.3f}). "
-                f"Advancing >>> LIFT_OBJECT <<<"
-            )
-            verified = "LIFT_OBJECT"
+        obj_err = err_to(object_xy.get(st.obj))
+        place_err = err_to(st.place_xy)
+        grasp_z = OBJECT_CATALOG[st.obj]["grasp_z"]
+        hover_z = CONFIG.ELEVATION_HOVER
 
-        elif verified == "LIFT_OBJECT" and eef_pos[2] >= cls.LIFT_THRESHOLD_Z and clamped:
-            print(
-                f"  [Progression Guard] Object elevated to Z={eef_pos[2]:.3f}m. "
-                f"Advancing >>> HOLD_STABLE <<<"
-            )
-            verified = "HOLD_STABLE"
+        if st.kind == "APPROACH":
+            if obj_err < cls.ALIGN_TOLERANCE_M and abs(z - hover_z) < CONFIG.HOVER_ELEVATION_TOLERANCE_M and opened:
+                return cls._advance(plan, idx, f"already hovering above the {st.obj} ({obj_err * 1000:.1f} mm)")
+        elif st.kind == "DESCEND":
+            if obj_err >= cls.ALIGN_TOLERANCE_M or not opened:
+                return go("APPROACH", f"not aligned above the {st.obj} with open jaws (err {obj_err * 1000:.1f} mm)")
+            if z <= grasp_z + 0.065:
+                return cls._advance(plan, idx, f"already at grasp height Z={z:.3f} m")
+        elif st.kind == "GRASP":
+            if not opened:
+                return go("APPROACH", "jaws are not open before grasping")
+            if obj_err >= cls.ALIGN_TOLERANCE_M:
+                return go("APPROACH", f"not aligned with the {st.obj} (err {obj_err * 1000:.1f} mm)")
+            if z > grasp_z + 0.065:
+                return go("DESCEND", f"too high to grasp (Z={z:.3f} m)")
+        elif st.kind == "LIFT":
+            if opened:
+                return go("GRASP", "jaws still open")
+            if not clamped:
+                return recover(f"jaws closed empty (servo {gripper_qpos:.3f})")
+        elif st.kind in ("TRANSPORT", "LOWER", "RELEASE"):
+            if not clamped:
+                return recover(f"object no longer clamped (servo {gripper_qpos:.3f})")
+            if st.kind == "TRANSPORT" and z < cls.LIFT_THRESHOLD_Z:
+                return go("LIFT", f"object not lifted yet (Z={z:.3f} m)")
+            if st.kind == "LOWER" and place_err >= cls.ALIGN_TOLERANCE_M:
+                return go("TRANSPORT", f"not above the placement point (err {place_err * 1000:.1f} mm)")
+            if st.kind == "RELEASE" and z > grasp_z + CONFIG.PLACE_RELEASE_CLEARANCE_M + 0.03:
+                return go("LOWER", f"object not lowered to the table yet (Z={z:.3f} m)")
+        elif st.kind == "DONE" and st.final_skill == "PICK":
+            if not clamped:
+                return recover("task marked done but nothing is clamped")
+            if z < cls.LIFT_THRESHOLD_Z:
+                return go("LIFT", f"object not lifted (Z={z:.3f} m)")
+        return action
 
-        is_complete = (verified == "HOLD_STABLE" and clamped and eef_pos[2] >= cls.LIFT_THRESHOLD_Z)
-        return verified, clamped, is_complete
+    @staticmethod
+    def _advance(plan: TaskPlan, idx: int, why: str) -> Action:
+        if idx + 1 < len(plan.steps):
+            print(f"  [Progression Guard] {why} -> advancing to >>> {plan.steps[idx + 1].key} <<<")
+            return ("step", idx + 1)
+        return ("step", idx)
 
 
 def print_plan_banner(plan: Dict[str, Any], decision_res: Optional[Any], elapsed: float, query_id: int):
-    """Prints a structured banner detailing physical reasoning and calibrated System 1 probabilities."""
+    """Prints the VLM perception and Laya's calibrated probabilities for one query."""
     print("\n" + "=" * 70)
-    print(f"  VLM HIGH-LEVEL SEMANTIC PLAN #{query_id} (Latency: {elapsed:.2f}s)")
+    print(f"  QUERY #{query_id}: VLM PERCEPTION -> LAYA DECISION (Latency: {elapsed:.2f}s)")
     print("=" * 70)
     reasoning = plan.get("reasoning", {})
     if isinstance(reasoning, dict):
-        print("  [Step-by-Step Physical Analysis]:")
+        print("  [VLM Camera Observations]:")
         for k, v in reasoning.items():
-            clean_k = k.replace("_", " ").title()
-            print(f"    - {clean_k}: {v}")
+            print(f"    - {k.replace('_', ' ').title()}: {v}")
     else:
-        print(f"  Reasoning: {reasoning}")
+        print(f"  Observations: {reasoning}")
 
-    visual_state = plan.get("visual_state", {})
-    print(f"  Visual State:         {visual_state}")
-    print(f"  Detected Stage:       {plan.get('current_stage')}")
-    print(f"  VLM Proposed Intent:  >>> {plan.get('next_subgoal_intent')} <<<")
-    print(f"  Task Complete:        {plan.get('is_task_complete')}")
+    print("  [VLM Visual State]:")
+    for k, v in (plan.get("visual_state") or {}).items():
+        print(f"    - {k}: {v}")
 
-    if decision_res:
-        decisions_to_show = []
-        if isinstance(decision_res, dict) and decision_res.get("success"):
-            decisions_to_show.append(decision_res)
-        elif isinstance(decision_res, list):
-            decisions_to_show.extend([d for d in decision_res if d and d.get("success")])
-
-        for dec in decisions_to_show:
-            backend_label = (
-                "Laya (ModernBERT System 1)"
-                if dec.get("backend") == "laya"
-                else "H2O-Lightning Discriminative Decision Layer"
-            )
-            print(f"\n  [{backend_label}]")
-            print(f"  Decision Latency: {dec.get('latency_ms', 0):.1f} ms")
-            print(f"  Winner Primitive: >>> {dec.get('choice')} <<< (Confidence: {dec.get('confidence', 0):.2%})")
-            print("  Calibrated Action Primitive Probabilities:")
-            probs = dec.get("probabilities", {})
-            for prim, p in probs.items():
-                bar = "█" * int(p * 25)
-                marker = " ◄── WINNER" if prim == dec.get("choice") else ""
-                print(f"    {prim:<20} {p:>6.2%} | {bar}{marker}")
+    if isinstance(decision_res, dict) and not decision_res.get("success"):
+        print(f"\n  [Laya (ModernBERT System 1)] Decision failed: {decision_res.get('error')}")
+    elif isinstance(decision_res, dict):
+        dec = decision_res
+        print("\n  [Laya (ModernBERT System 1)]")
+        print(f"  Decision Latency: {dec.get('latency_ms', 0):.1f} ms")
+        print(f"  Winner Primitive: >>> {dec.get('choice')} <<< (Confidence: {dec.get('confidence', 0):.2%})")
+        print("  Calibrated Action Primitive Probabilities:")
+        for prim, p in dec.get("probabilities", {}).items():
+            bar = "█" * int(p * 25)
+            marker = " ◄── WINNER" if prim == dec.get("choice") else ""
+            print(f"    {prim:<20} {p:>6.2%} | {bar}{marker}")
     print("=" * 70 + "\n")

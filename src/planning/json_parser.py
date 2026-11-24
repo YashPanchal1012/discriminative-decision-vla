@@ -7,7 +7,7 @@ Handles:
   - Balanced curly brace depth tracking
   - Trailing comma syntax errors (, } and , ])
   - Truncated generations (auto-closing strings, arrays, and dictionaries)
-  - Schema normalization and regex fallback extraction for critical fields
+  - Perception schema normalization and regex fallback extraction for visual_state fields
 """
 
 import json
@@ -15,85 +15,67 @@ import re
 from typing import Dict, Any
 
 
-def ensure_plan_keys(d: Dict[str, Any], raw_text: str = "") -> Dict[str, Any]:
+_VISUAL_KEY_ALIASES = {
+    "arm_relation_to_object": ["arm_relation_to_cube", "arm_relation"],
+    "object_grasped": ["cube_grasped", "grasped"],
+}
+
+
+def ensure_perception_keys(d: Dict[str, Any], raw_text: str = "") -> Dict[str, Any]:
     """
-    Ensures that essential VLA semantic plan keys exist with valid fallbacks.
-    Normalizes schema variations across model generations.
+    Normalizes a VLM perception output to {"reasoning": {...}, "visual_state": {...}}.
+    Accepts legacy cube-specific key names. If no JSON could be parsed, recovers the
+    visual_state enum fields from the raw text by regex. Never invents an action decision.
     """
     if not isinstance(d, dict):
         d = {}
 
-    # 1. Normalize next_subgoal_intent
-    if "next_subgoal_intent" not in d:
-        for alias in ["proposed_subgoal", "subgoal", "intent", "action"]:
-            if alias in d and d[alias]:
-                d["next_subgoal_intent"] = d[alias]
-                break
+    vs = d.get("visual_state")
+    if not isinstance(vs, dict):
+        vs = {}
 
-    if "next_subgoal_intent" not in d and raw_text:
-        intent_match = re.search(r'"next_subgoal_intent"\s*:\s*"([^"]+)"', raw_text)
-        if intent_match:
-            d["next_subgoal_intent"] = intent_match.group(1).strip()
-        else:
-            for prim in [
-                "APPROACH_PRE_GRASP",
-                "DESCEND_TO_OBJECT",
-                "GRASP_OBJECT",
-                "LIFT_OBJECT",
-                "HOLD_STABLE",
-                "RECOVERY_REOPEN",
-            ]:
-                if prim in raw_text:
-                    d["next_subgoal_intent"] = prim
+    for canonical, aliases in _VISUAL_KEY_ALIASES.items():
+        if canonical not in vs:
+            for alias in aliases:
+                if alias in vs:
+                    vs[canonical] = vs.pop(alias)
                     break
-            else:
-                d["next_subgoal_intent"] = "APPROACH_PRE_GRASP"
 
-    # Also keep proposed_subgoal synchronized for backwards compatibility
-    if "proposed_subgoal" not in d and "next_subgoal_intent" in d:
-        d["proposed_subgoal"] = d["next_subgoal_intent"]
+    if raw_text:
+        if "gripper_status" not in vs:
+            m = re.search(r'"gripper_status"\s*:\s*"(OPEN|CLAMPED|CLOSED)"', raw_text)
+            if m:
+                vs["gripper_status"] = m.group(1)
+        if "arm_relation_to_object" not in vs:
+            m = re.search(r'"arm_relation_to_(?:object|cube)"\s*:\s*"([A-Z_]+)"', raw_text)
+            if m:
+                vs["arm_relation_to_object"] = m.group(1)
+        if "object_grasped" not in vs:
+            m = re.search(r'"(?:object|cube)_grasped"\s*:\s*(true|false)', raw_text, re.IGNORECASE)
+            if m:
+                vs["object_grasped"] = m.group(1).lower() == "true"
 
-    # 2. Normalize current_stage
-    if "current_stage" not in d:
-        for alias in ["manipulation_stage", "stage"]:
-            if alias in d and d[alias]:
-                d["current_stage"] = d[alias]
-                break
-
-    if "current_stage" not in d and raw_text:
-        stage_match = re.search(r'"current_stage"\s*:\s*"([^"]+)"', raw_text)
-        d["current_stage"] = stage_match.group(1).strip() if stage_match else "INITIAL"
-
-    # 3. Normalize is_task_complete
-    if "is_task_complete" not in d:
-        if raw_text:
-            complete_match = re.search(
-                r'"is_task_complete"\s*:\s*(true|false)', raw_text, re.IGNORECASE
-            )
-            d["is_task_complete"] = (
-                (complete_match.group(1).lower() == "true") if complete_match else False
-            )
-        else:
-            d["is_task_complete"] = False
-
-    # 4. Defaults for visual_state and reasoning
-    if "visual_state" not in d:
-        d["visual_state"] = {}
-    if "reasoning" not in d:
-        d["reasoning"] = {"raw": raw_text[:200] if raw_text else "No reasoning provided."}
-
+    d["visual_state"] = vs
+    if not isinstance(d.get("reasoning"), dict):
+        d["reasoning"] = {"raw": (raw_text[:200] if raw_text else "No observations provided.")}
     return d
 
 
-def extract_json(raw_text: str) -> Dict[str, Any]:
+def extract_json(raw_text: str, perception: bool = True) -> Dict[str, Any]:
     """
     Robustly extracts and parses JSON from model generation text.
     Uses multi-stage recovery:
       1. Direct parse
       2. Trailing comma cleanup
       3. Open quote and brace closure for truncated streams
-      4. Regex field extraction as ultimate fallback
+      4. Regex field extraction as ultimate fallback (perception mode only)
+
+    perception=True normalizes the result to the perception schema (reasoning + visual_state).
+    perception=False returns the parsed object unchanged ({} if nothing parses), e.g. for task plans.
     """
+    def _finish(data: Dict[str, Any]) -> Dict[str, Any]:
+        return ensure_perception_keys(data, raw_text) if perception else data
+
     cleaned = raw_text.strip()
     if "```json" in cleaned:
         cleaned = cleaned.split("```json")[1].split("```")[0].strip()
@@ -138,7 +120,7 @@ def extract_json(raw_text: str) -> Dict[str, Any]:
     try:
         data = json.loads(candidate)
         if isinstance(data, dict):
-            return ensure_plan_keys(data, raw_text)
+            return _finish(data)
     except Exception:
         pass
 
@@ -147,7 +129,7 @@ def extract_json(raw_text: str) -> Dict[str, Any]:
     try:
         data = json.loads(sub)
         if isinstance(data, dict):
-            return ensure_plan_keys(data, raw_text)
+            return _finish(data)
     except Exception:
         pass
 
@@ -182,10 +164,13 @@ def extract_json(raw_text: str) -> Dict[str, Any]:
     try:
         data = json.loads(repaired)
         if isinstance(data, dict):
-            return ensure_plan_keys(data, raw_text)
+            return _finish(data)
     except Exception:
         pass
 
     # 4. Fallback: Regex extraction of critical fields
-    print(f"[Planner Warning] JSON parse failed on raw output; extracting fields via regex...")
-    return ensure_plan_keys({}, raw_text)
+    if not perception:
+        print("[Planner Warning] JSON parse failed on task-plan output.")
+        return {}
+    print("[Planner Warning] JSON parse failed on raw output; extracting fields via regex...")
+    return ensure_perception_keys({}, raw_text)

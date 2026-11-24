@@ -15,7 +15,10 @@ class MultiObjectLift(Lift):
     the robot base at X = -0.52m), placing objects in the open, unobstructed workspace.
     """
 
-    def __init__(self, **kwargs):
+    def __init__(self, placement_seed=None, **kwargs):
+        # robosuite's UniformRandomSampler defaults to an unseeded np.random.default_rng(), so
+        # np.random.seed() does NOT make scenes reproducible. Pass placement_seed for repeatable layouts.
+        self._placement_rng = np.random.default_rng(placement_seed)
         if "horizon" not in kwargs:
             kwargs["horizon"] = 2000
         super().__init__(**kwargs)
@@ -69,6 +72,7 @@ class MultiObjectLift(Lift):
             ensure_valid_placement=True,
             reference_pos=self.table_offset,
             z_offset=0.01,
+            rng=self._placement_rng,
         )
 
         # 5. Register all objects into the MuJoCo task
