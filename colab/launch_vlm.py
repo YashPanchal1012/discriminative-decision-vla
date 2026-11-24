@@ -78,7 +78,7 @@ def get_status():
 def launch():
     print("=" * 65)
     print(f"  Colab VLM Foundation Server Manager ({SESSION_NAME})")
-    print(f"  Model: Qwen/Qwen3-VL-8B-Instruct")
+    print(f"  Models: Qwen/Qwen3-VL-8B-Instruct + SAM 2.1 (facebook/sam2.1-hiera-large)")
     print("=" * 65)
 
     # 1. Check or create session
@@ -96,7 +96,7 @@ def launch():
     time.sleep(2.0)
 
     # 3. Launch runner script on remote node
-    print(f"[Step 3/4] Launching Qwen3.5-9B and Cloudflare tunnel on remote node...")
+    print(f"[Step 3/4] Launching Qwen3-VL + SAM 2 and Cloudflare tunnel on remote node...")
     run_cmd(f"colab ssh -s {SESSION_NAME} -- bash {REMOTE_RUN_SCRIPT}")
 
     # 4. Retrieve tunnel URL
@@ -117,7 +117,7 @@ def launch():
 
     print("\n" + "=" * 65)
     print(f"  SUCCESS! Remote Colab VLM Server is LIVE on NVIDIA L4")
-    print(f"  Model: Qwen/Qwen3-VL-8B-Instruct")
+    print(f"  Models: Qwen/Qwen3-VL-8B-Instruct + SAM 2.1 (facebook/sam2.1-hiera-large)")
     print(f"  Tunnel URL: {tunnel_url}")
     print("=" * 65)
     print("\nTo run the simulation using this endpoint:")

@@ -64,10 +64,12 @@ class ColabVLMClient:
         pil_img.save(buf, format="JPEG", quality=90)
         return base64.b64encode(buf.getvalue()).decode("utf-8")
 
-    def ground(self, image: Any, target_description: str) -> Optional[Dict[str, Any]]:
+    def ground(self, image: Any, target_description: str, segment: bool = True) -> Optional[Dict[str, Any]]:
         """
         Queries the Colab VLM to ground target object in 2D image coordinates.
-        Returns dict with keys: 'box_2d_1000', 'confidence', 'orientation_yaw_deg', 'inference_time_ms'.
+        Returns dict with keys: 'success', 'box_xyxy' ([x1, y1, x2, y2] pixels of the submitted image),
+        'mask_png_base64' (SAM 2 mask, or None when SAM is off or segment=False), 'mask_score',
+        'inference_time_ms'.
         """
         if not self.endpoint_url:
             return None
@@ -75,6 +77,7 @@ class ColabVLMClient:
         payload = {
             "image_base64": b64,
             "target_description": target_description,
+            "segment": segment,
         }
         try:
             resp = requests.post(

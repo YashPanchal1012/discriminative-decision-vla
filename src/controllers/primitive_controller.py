@@ -102,31 +102,11 @@ class OverheadVisualGrounding:
             area = cv2.contourArea(cnt)
             # Enforce object area bounds (rejects small noise and large robot base/links)
             if 15 <= area <= 500:
-                M = cv2.moments(cnt)
-                if M["m00"] > 0:
-                    u = float(M["m10"] / M["m00"])
-                    v = float(M["m01"] / M["m00"])
-                    world_x, world_y = self.pixel_to_table_coords(u, v)
+                pose = self._contour_pose(cnt, color)
+                if pose is not None:
+                    u, v, yaw = pose
                     # Reachable tabletop sector only (rejects the robot base, r < 0.14 m from it)
-                    if in_perception_workspace(world_x, world_y):
-                        rect = cv2.minAreaRect(cnt)
-                        pts = cv2.boxPoints(rect)
-                        d01 = float(np.linalg.norm(pts[0] - pts[1]))
-                        d12 = float(np.linalg.norm(pts[1] - pts[2]))
-                        aspect = max(d01, d12) / (min(d01, d12) + 1e-5)
-                        if aspect > 1.8:
-                            # Slender object (pen): extract principal long-axis yaw
-                            edge = pts[0] - pts[1] if d01 > d12 else pts[1] - pts[2]
-                            yaw = float(np.arctan2(edge[0], edge[1]))
-                        elif "can" in color or "soda" in color or "coke" in color or "cyan" in color:
-                            # Rotationally symmetric cylinder: any jaw orientation works
-                            yaw = 0.0
-                        else:
-                            # Square cube: face orientation is only defined modulo 90 deg. Its diagonal
-                            # (56.6 mm) exceeds the jaw aperture (55.2 mm), so jaws must clamp across faces.
-                            edge = pts[0] - pts[1]
-                            yaw = float(np.arctan2(edge[0], edge[1]))
-                            yaw = float((yaw + np.pi / 4.0) % (np.pi / 2.0) - np.pi / 4.0)
+                    if in_perception_workspace(*self.pixel_to_table_coords(u, v)):
                         candidates.append((area, u, v, yaw))
 
         if not candidates:
@@ -134,6 +114,105 @@ class OverheadVisualGrounding:
 
         candidates.sort(key=lambda x: x[0], reverse=True)
         return candidates[0][1], candidates[0][2], candidates[0][3]
+
+    @staticmethod
+    def _contour_pose(cnt: np.ndarray, target_desc: str) -> Optional[Tuple[float, float, float]]:
+        """(u, v, yaw_rad) of one object contour, whatever produced its mask (HSV, SAM 2, GrabCut).
+        yaw follows world axes: u maps to world Y and v to world X (see pixel_to_table_coords)."""
+        M = cv2.moments(cnt)
+        if M["m00"] <= 0:
+            return None
+        u = float(M["m10"] / M["m00"])
+        v = float(M["m01"] / M["m00"])
+        desc = target_desc.lower()
+        pts = cv2.boxPoints(cv2.minAreaRect(cnt))
+        d01 = float(np.linalg.norm(pts[0] - pts[1]))
+        d12 = float(np.linalg.norm(pts[1] - pts[2]))
+        aspect = max(d01, d12) / (min(d01, d12) + 1e-5)
+        if aspect > 1.8:
+            # Slender object (pen): extract principal long-axis yaw
+            edge = pts[0] - pts[1] if d01 > d12 else pts[1] - pts[2]
+            yaw = float(np.arctan2(edge[0], edge[1]))
+        elif "can" in desc or "soda" in desc or "coke" in desc or "cyan" in desc:
+            # Rotationally symmetric cylinder: any jaw orientation works
+            yaw = 0.0
+        else:
+            # Square cube: face orientation is only defined modulo 90 deg. Its diagonal
+            # (56.6 mm) exceeds the jaw aperture (55.2 mm), so jaws must clamp across faces.
+            # For an unknown compact object this is still a valid face-aligned guess.
+            edge = pts[0] - pts[1]
+            yaw = float(np.arctan2(edge[0], edge[1]))
+            yaw = float((yaw + np.pi / 4.0) % (np.pi / 2.0) - np.pi / 4.0)
+        return u, v, yaw
+
+    @staticmethod
+    def _expand_box(box_xyxy, img_w: int, img_h: int, frac: float = 0.15, min_px: int = 4):
+        """Integer box grown by frac of its size (at least min_px), clamped to the image."""
+        x1, y1, x2, y2 = [float(b) for b in box_xyxy]
+        mx = max(min_px, frac * (x2 - x1))
+        my = max(min_px, frac * (y2 - y1))
+        return (
+            int(max(0, np.floor(x1 - mx))), int(max(0, np.floor(y1 - my))),
+            int(min(img_w - 1, np.ceil(x2 + mx))), int(min(img_h - 1, np.ceil(y2 + my))),
+        )
+
+    def _grabcut_mask(self, img_rgb: np.ndarray, box_xyxy) -> Optional[np.ndarray]:
+        """Class-agnostic local fallback when no SAM 2 mask is available: GrabCut initialised from the
+        (slightly grown) box. Outside the box is treated as definite background."""
+        h, w = img_rgb.shape[:2]
+        x1, y1, x2, y2 = self._expand_box(box_xyxy, w, h)
+        if x2 - x1 < 4 or y2 - y1 < 4:
+            return None
+        gc_mask = np.zeros((h, w), np.uint8)
+        bgd, fgd = np.zeros((1, 65), np.float64), np.zeros((1, 65), np.float64)
+        try:
+            cv2.grabCut(
+                cv2.cvtColor(img_rgb, cv2.COLOR_RGB2BGR), gc_mask, (x1, y1, x2 - x1, y2 - y1),
+                bgd, fgd, 5, cv2.GC_INIT_WITH_RECT,
+            )
+        except cv2.error:
+            return None
+        return np.isin(gc_mask, (cv2.GC_FGD, cv2.GC_PR_FGD))
+
+    def _pose_from_box(
+        self,
+        img_rgb: np.ndarray,
+        box_xyxy,
+        target_desc: str,
+        mask: Optional[np.ndarray] = None,
+        source: str = "VLM",
+    ) -> Optional[Tuple[float, float, float]]:
+        """Turns a grounded box (+ optional mask) into a tabletop (X, Y, yaw_rad).
+        Mask order: given mask (SAM 2), else GrabCut in the box, else the box center with yaw 0."""
+        h, w = img_rgb.shape[:2]
+        seg = "SAM2"
+        if mask is None or not mask.any():
+            mask, seg = self._grabcut_mask(img_rgb, box_xyxy), "GrabCut"
+
+        pose = None
+        if mask is not None:
+            # Keep only pixels near the box, so a mask that leaks onto a neighbour or the arm is cut off
+            x1, y1, x2, y2 = self._expand_box(box_xyxy, w, h)
+            clipped = np.zeros((h, w), np.uint8)
+            clipped[y1:y2 + 1, x1:x2 + 1] = mask[y1:y2 + 1, x1:x2 + 1].astype(np.uint8)
+            contours, _ = cv2.findContours(clipped, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+            contours = [c for c in contours if cv2.contourArea(c) >= 6]
+            if contours:
+                pose = self._contour_pose(max(contours, key=cv2.contourArea), target_desc)
+
+        if pose is None:
+            seg = "box center"
+            pose = ((box_xyxy[0] + box_xyxy[2]) / 2.0, (box_xyxy[1] + box_xyxy[3]) / 2.0, 0.0)
+            print(f"[{source} Grounding] No usable mask for '{target_desc}'; using box center and yaw 0.")
+
+        u, v, yaw = pose
+        world_x, world_y = self.pixel_to_table_coords(u, v)
+        if not in_perception_workspace(world_x, world_y):
+            print(f"[{source} Grounding] '{target_desc}' grounded outside reachable workspace: X={world_x:.3f}m, Y={world_y:.3f}m")
+            return None
+        print(f"[{source} Grounding] '{target_desc}' at pixel ({u:.1f}, {v:.1f}) via {seg} -> "
+              f"World X={world_x:.4f}m, Y={world_y:.4f}m, Yaw={np.degrees(yaw):+.1f}°")
+        return float(world_x), float(world_y), float(yaw)
 
     def pixel_to_table_coords(self, u: float, v: float) -> Tuple[float, float]:
         """Projects (u, v) image pixel onto horizontal tabletop plane (X, Y)."""
@@ -153,30 +232,34 @@ class OverheadVisualGrounding:
         api_key: Optional[str] = None,
     ) -> Optional[Tuple[float, float, float]]:
         """
-        Zero-shot 2D visual grounding directly from raw overhead RGB frame using a VLM.
-        Takes raw 512x512 image without any HSV color filtering or morphological masks,
-        queries the model to predict normalized 2D bounding box [ymin, xmin, ymax, xmax] (0..1000)
-        and long-axis yaw orientation, projects the center pixel to 3D tabletop coordinates (world_x, world_y),
-        and verifies reachable tabletop bounds.
+        Open-vocabulary grounding on the raw overhead RGB frame (no color tables):
+          1. A VLM picks the object and returns a box (Colab Qwen in its native bbox_2d format,
+             else Gemini in its native box_2d [ymin, xmin, ymax, xmax] 0..1000 format).
+          2. The box is turned into a pixel mask (SAM 2 on the Colab server, else local GrabCut).
+          3. Centroid and yaw come from the mask contour, the same geometry the HSV path uses, and the
+             centroid is projected onto the tabletop plane.
+        The VLM is never asked for yaw: it guesses angles rather than measuring them.
         """
         from PIL import Image
         if isinstance(img_rgb, np.ndarray):
             pil_img = Image.fromarray(img_rgb)
         else:
             pil_img = img_rgb
+            img_rgb = np.asarray(pil_img.convert("RGB"))
+        h, w = img_rgb.shape[:2]
 
         # Disambiguate simple color words into precise semantic object queries
         t_clean = target_desc.lower().strip()
         if t_clean in ["red", "green", "blue"]:
             semantic_target = f"{t_clean} cube on the table"
         elif "pen" in t_clean or t_clean == "yellow":
-            semantic_target = "slender yellow pen on the table (do not detect the yellow robot arm links)"
+            semantic_target = "pen lying on the table (not the yellow robot arm)"
         elif "can" in t_clean or "soda" in t_clean or "coke" in t_clean:
-            semantic_target = "cylindrical soda can on the table"
+            semantic_target = "soda can on the table"
         else:
             semantic_target = target_desc
 
-        # 1. Prefer remote Colab Qwen2.5-VL server if configured
+        # 1. Prefer the remote Colab Qwen + SAM 2 server if configured
         target_colab_url = self.colab_url or os.environ.get("COLAB_VLM_URL")
         if target_colab_url:
             try:
@@ -184,29 +267,26 @@ class OverheadVisualGrounding:
                     from planning.colab_vlm_client import ColabVLMClient
                 except ImportError:
                     from src.planning.colab_vlm_client import ColabVLMClient
-                c_client = ColabVLMClient(endpoint_url=target_colab_url)
-                res = c_client.ground(pil_img, semantic_target)
-                if res and res.get("success"):
-                    box = res.get("box_2d_1000")
-                    conf = float(res.get("confidence", 0.85))
-                    yaw_deg = float(res.get("orientation_yaw_deg", 0.0))
-                    if box and len(box) == 4 and conf >= 0.35:
-                        ymin, xmin, ymax, xmax = [float(b) for b in box]
-                        if not ((xmax <= xmin) or (ymax <= ymin) or (xmax - xmin < 2 and ymax - ymin < 2) or (ymin <= 5 and xmin <= 5 and ymax >= 995 and xmax >= 995)):
-                            if max(box) <= 1.0:
-                                u_pred = ((xmin + xmax) / 2.0) * self.img_width
-                                v_pred = ((ymin + ymax) / 2.0) * self.img_height
-                            else:
-                                # Standard 0..1000 normalized scale (box_2d_1000)
-                                u_pred = ((xmin + xmax) / 2000.0) * self.img_width
-                                v_pred = ((ymin + ymax) / 2000.0) * self.img_height
-                            world_x, world_y = self.pixel_to_table_coords(u_pred, v_pred)
-                            yaw_rad = float(np.radians(yaw_deg))
-                            if in_perception_workspace(world_x, world_y):
-                                print(f"[Colab Qwen2.5-VL Grounding] Success: '{target_desc}' at pixel ({u_pred:.1f}, {v_pred:.1f}) -> World X={world_x:.4f}m, Y={world_y:.4f}m, Yaw={yaw_deg:+.1f}° ({res.get('inference_time_ms', 0)}ms)")
-                                return float(world_x), float(world_y), yaw_rad
-                            else:
-                                print(f"[Colab Qwen2.5-VL Grounding] Target grounded outside reachable workspace: X={world_x:.3f}m, Y={world_y:.3f}m")
+                res = ColabVLMClient(endpoint_url=target_colab_url).ground(pil_img, semantic_target)
+                if res and res.get("success") and len(res.get("box_xyxy") or []) == 4:
+                    box = [float(b) for b in res["box_xyxy"]]
+                    sent_w, sent_h = (res.get("image_size") or [w, h])[:2]
+                    if (sent_w, sent_h) != (w, h):
+                        box = [box[0] * w / sent_w, box[1] * h / sent_h, box[2] * w / sent_w, box[3] * h / sent_h]
+                    mask = None
+                    if res.get("mask_png_base64"):
+                        import base64
+                        import io
+                        m = Image.open(io.BytesIO(base64.b64decode(res["mask_png_base64"]))).convert("L")
+                        if m.size != (w, h):
+                            m = m.resize((w, h), Image.NEAREST)
+                        mask = np.asarray(m) > 127
+                    if box[2] - box[0] >= 2 and box[3] - box[1] >= 2:
+                        print(f"[Colab VLM] '{semantic_target}' box {[round(b) for b in box]} "
+                              f"(SAM IoU {res.get('mask_score')}, {res.get('inference_time_ms', 0)}ms)")
+                        return self._pose_from_box(img_rgb, box, target_desc, mask=mask, source="Colab VLM")
+                elif res is not None:
+                    print(f"[Colab VLM] No box for '{semantic_target}': {str(res.get('raw_output', res.get('error')))[:120]}")
             except Exception as e:
                 print(f"[Colab Grounding Fallback] Warning: Colab VLM query failed ({e}), falling back to Gemini API.")
 
@@ -217,16 +297,15 @@ class OverheadVisualGrounding:
             return None
 
         prompt = f"""You are a high-precision robotic vision system for an SO-101 manipulator.
-You are given a 512x512 overhead top-down camera view of a tabletop workspace.
+You are given a {w}x{h} overhead top-down camera view of a tabletop workspace.
 Target object to locate: "{semantic_target}"
 
-Locate the center of the target tabletop object ("{semantic_target}") on the table.
+Locate the target object ("{semantic_target}") resting on the table.
 CRITICAL: Do NOT select any parts of the robot arm or base (the robot arm is yellow and black). Select ONLY the target manipulation object resting on the table surface.
 Return ONLY valid JSON:
 {{
   "target_name": "{semantic_target}",
-  "box_2d_1000": [ymin, xmin, ymax, xmax], // Bounding box normalized to 0..1000 (0=top/left, 1000=bottom/right)
-  "orientation_yaw_deg": 0.0, // For slender objects (pen/cylinder), angle of long axis in degrees (-90 to +90). For symmetric cubes, 0.0.
+  "box_2d": [ymin, xmin, ymax, xmax], // Bounding box normalized to 0..1000 (0=top/left, 1000=bottom/right)
   "confidence": 0.95
 }}
 """
@@ -280,56 +359,28 @@ Return ONLY valid JSON:
             except Exception as e:
                 print(f"[VLM Grounding] JSON parse error: {e}. Raw text: {raw_text[:120]}")
                 return None
+        if isinstance(data, list):
+            data = data[0] if data and isinstance(data[0], dict) else {}
 
         confidence = float(data.get("confidence", 1.0))
         if confidence < 0.35:
             print(f"[VLM Grounding] Low confidence ({confidence:.2f}) returned for '{target_desc}'.")
             return None
 
-        # Extract normalized coordinates
-        box = data.get("box_2d_1000") or data.get("box_2d")
-        if box and len(box) == 4:
-            ymin, xmin, ymax, xmax = [float(b) for b in box]
-            if (xmax <= xmin) or (ymax <= ymin) or (xmax - xmin < 2 and ymax - ymin < 2):
-                print(f"[VLM Grounding] Invalid empty bounding box returned: {box}")
-                return None
-            if ymin <= 5 and xmin <= 5 and ymax >= 995 and xmax >= 995:
-                print(f"[VLM Grounding] Full-frame box returned (undetected): {box}")
-                return None
-            if max(box) <= 1.0:
-                # 0..1 scale
-                u_pred = ((xmin + xmax) / 2.0) * self.img_width
-                v_pred = ((ymin + ymax) / 2.0) * self.img_height
-            else:
-                # Standard 0..1000 normalized scale (box_2d_1000)
-                u_pred = ((xmin + xmax) / 2000.0) * self.img_width
-                v_pred = ((ymin + ymax) / 2000.0) * self.img_height
-        elif "center_pixel" in data and len(data["center_pixel"]) == 2:
-            cp = data["center_pixel"]
-            if cp[0] == 0 and cp[1] == 0:
-                print(f"[VLM Grounding] Invalid zero center pixel returned: {cp}")
-                return None
-            if max(cp) > 512.0:
-                u_pred = (float(cp[0]) / 1000.0) * self.img_width
-                v_pred = (float(cp[1]) / 1000.0) * self.img_height
-            else:
-                u_pred = float(cp[0])
-                v_pred = float(cp[1])
-        else:
-            print(f"[VLM Grounding] Missing bounding box or center pixel in response: {data}")
+        box = data.get("box_2d") or data.get("box_2d_1000")
+        if not box or len(box) != 4:
+            print(f"[VLM Grounding] Missing bounding box in response: {data}")
             return None
-
-        world_x, world_y = self.pixel_to_table_coords(u_pred, v_pred)
-        yaw_deg = float(data.get("orientation_yaw_deg", 0.0))
-        yaw_rad = float(np.radians(yaw_deg))
-
-        # Enforce strict tabletop reachable workspace bounds
-        if in_perception_workspace(world_x, world_y):
-            print(f"[VLM Grounding] Success: '{target_desc}' at pixel ({u_pred:.1f}, {v_pred:.1f}) -> World X={world_x:.4f}m, Y={world_y:.4f}m, Yaw={yaw_deg:+.1f}°")
-            return float(world_x), float(world_y), float(yaw_rad)
-        else:
-            print(f"[VLM Grounding] Target '{target_desc}' grounded outside reachable workspace: X={world_x:.3f}m, Y={world_y:.3f}m")
+        ymin, xmin, ymax, xmax = [float(b) for b in box]
+        if (xmax <= xmin) or (ymax <= ymin) or (xmax - xmin < 2 and ymax - ymin < 2):
+            print(f"[VLM Grounding] Invalid empty bounding box returned: {box}")
             return None
+        if ymin <= 5 and xmin <= 5 and ymax >= 995 and xmax >= 995:
+            print(f"[VLM Grounding] Full-frame box returned (undetected): {box}")
+            return None
+        scale = 1.0 if max(box) <= 1.0 else 1000.0
+        box_xyxy = [xmin / scale * w, ymin / scale * h, xmax / scale * w, ymax / scale * h]
+        return self._pose_from_box(img_rgb, box_xyxy, target_desc, source="Gemini")
 
     def locate_target(
         self,
