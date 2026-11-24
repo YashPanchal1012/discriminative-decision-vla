@@ -31,6 +31,8 @@ class OverheadVisualGrounding:
     Calibrated for the overhead camera at [-0.2, 0.0, 3.0] with fovy=45.0 viewing the 4cm cube top face.
     """
 
+    VLM_INPUT_PIXELS = 512 * 512  # matches the Colab server's max_pixels, so the zoomed crop is not shrunk again
+
     def __init__(
         self,
         img_width: int = 512,
@@ -42,6 +44,7 @@ class OverheadVisualGrounding:
         vlm_model: str = "gemini-3.5-flash-lite",
         api_key: Optional[str] = None,
         colab_url: Optional[str] = None,
+        vlm_zoom: bool = True,
     ):
         if isinstance(img_width, str):
             perception_mode = img_width
@@ -59,6 +62,7 @@ class OverheadVisualGrounding:
         self.vlm_model = vlm_model
         self.api_key = api_key or os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
         self.colab_url = colab_url or os.environ.get("COLAB_VLM_URL")
+        self.vlm_zoom = vlm_zoom  # crop to the table workspace before VLM grounding
         self.target_cache: Dict[str, Tuple[float, float, float]] = {}
 
     def clear_cache(self):
@@ -214,6 +218,25 @@ class OverheadVisualGrounding:
               f"World X={world_x:.4f}m, Y={world_y:.4f}m, Yaw={np.degrees(yaw):+.1f}°")
         return float(world_x), float(world_y), float(yaw)
 
+    def table_to_pixel(self, x: float, y: float) -> Tuple[float, float]:
+        """Inverse of pixel_to_table_coords: tabletop (X, Y) to image (u, v)."""
+        u = self.img_width / 2.0 + (y - self.cam_pos[1]) / self.dz * self.focal_length
+        v = self.img_height / 2.0 + (x - self.cam_pos[0]) / self.dz * self.focal_length
+        return float(u), float(v)
+
+    def workspace_crop(self, margin_m: float = 0.02) -> Tuple[int, int, int, int]:
+        """Pixel box (x1, y1, x2, y2) bounding the perception sector. The overhead camera sees far more
+        than the table, so objects are only 10 to 20 px wide in the full frame."""
+        bx, by = CONFIG.ROBOT_BASE_XY
+        r_max = CONFIG.PERCEPTION_RADIUS_M[1]
+        y_half = r_max * np.sin(np.radians(min(CONFIG.PERCEPTION_BEARING_MAX_DEG, 90.0)))
+        u1, v1 = self.table_to_pixel(CONFIG.PERCEPTION_MIN_X - margin_m, by - y_half - margin_m)
+        u2, v2 = self.table_to_pixel(bx + r_max + margin_m, by + y_half + margin_m)
+        return (
+            int(max(0, np.floor(min(u1, u2)))), int(max(0, np.floor(min(v1, v2)))),
+            int(min(self.img_width, np.ceil(max(u1, u2)))), int(min(self.img_height, np.ceil(max(v1, v2)))),
+        )
+
     def pixel_to_table_coords(self, u: float, v: float) -> Tuple[float, float]:
         """Projects (u, v) image pixel onto horizontal tabletop plane (X, Y)."""
         u_c = u - (self.img_width / 2.0)
@@ -233,6 +256,8 @@ class OverheadVisualGrounding:
     ) -> Optional[Tuple[float, float, float]]:
         """
         Open-vocabulary grounding on the raw overhead RGB frame (no color tables):
+          0. The frame is cropped to the table workspace and enlarged to the VLM's pixel budget, so small
+             objects get about 4x more pixels (boxes are mapped back to the full frame afterwards).
           1. A VLM picks the object and returns a box (Colab Qwen in its native bbox_2d format,
              else Gemini in its native box_2d [ymin, xmin, ymax, xmax] 0..1000 format).
           2. The box is turned into a pixel mask (SAM 2 on the Colab server, else local GrabCut).
@@ -248,14 +273,30 @@ class OverheadVisualGrounding:
             img_rgb = np.asarray(pil_img.convert("RGB"))
         h, w = img_rgb.shape[:2]
 
-        # Disambiguate simple color words into precise semantic object queries
+        # Workspace zoom: crop to the table and upscale to the VLM pixel budget (multiple of 32 px for Qwen).
+        if self.vlm_zoom:
+            cx1, cy1, cx2, cy2 = self.workspace_crop()
+        else:
+            cx1, cy1, cx2, cy2 = 0, 0, w, h
+        crop_w, crop_h = cx2 - cx1, cy2 - cy1
+        s = (self.VLM_INPUT_PIXELS / float(crop_w * crop_h)) ** 0.5
+        send_w, send_h = max(32, int(crop_w * s) // 32 * 32), max(32, int(crop_h * s) // 32 * 32)
+        vlm_img = pil_img.crop((cx1, cy1, cx2, cy2)).resize((send_w, send_h), Image.LANCZOS)
+        sx, sy = send_w / float(crop_w), send_h / float(crop_h)
+
+        def to_full(b):
+            """Box in sent-image pixels -> box in full-frame pixels."""
+            return [b[0] / sx + cx1, b[1] / sy + cy1, b[2] / sx + cx1, b[3] / sy + cy1]
+
+        # Disambiguate simple color words into precise semantic object queries. Describe what the camera
+        # sees: from straight above the can shows its red top, and "soda can" alone matched the grey pen.
         t_clean = target_desc.lower().strip()
         if t_clean in ["red", "green", "blue"]:
-            semantic_target = f"{t_clean} cube on the table"
+            semantic_target = f"{t_clean} square cube"
         elif "pen" in t_clean or t_clean == "yellow":
             semantic_target = "pen lying on the table (not the yellow robot arm)"
         elif "can" in t_clean or "soda" in t_clean or "coke" in t_clean:
-            semantic_target = "soda can on the table"
+            semantic_target = "red soda can seen from above"
         else:
             semantic_target = target_desc
 
@@ -267,20 +308,18 @@ class OverheadVisualGrounding:
                     from planning.colab_vlm_client import ColabVLMClient
                 except ImportError:
                     from src.planning.colab_vlm_client import ColabVLMClient
-                res = ColabVLMClient(endpoint_url=target_colab_url).ground(pil_img, semantic_target)
+                res = ColabVLMClient(endpoint_url=target_colab_url).ground(vlm_img, semantic_target)
                 if res and res.get("success") and len(res.get("box_xyxy") or []) == 4:
-                    box = [float(b) for b in res["box_xyxy"]]
-                    sent_w, sent_h = (res.get("image_size") or [w, h])[:2]
-                    if (sent_w, sent_h) != (w, h):
-                        box = [box[0] * w / sent_w, box[1] * h / sent_h, box[2] * w / sent_w, box[3] * h / sent_h]
+                    box = to_full([float(b) for b in res["box_xyxy"]])
                     mask = None
                     if res.get("mask_png_base64"):
                         import base64
                         import io
+                        # SAM ran on the enlarged crop; shrink its mask back and paste it into the full frame
                         m = Image.open(io.BytesIO(base64.b64decode(res["mask_png_base64"]))).convert("L")
-                        if m.size != (w, h):
-                            m = m.resize((w, h), Image.NEAREST)
-                        mask = np.asarray(m) > 127
+                        m = m.resize((crop_w, crop_h), Image.BILINEAR)
+                        mask = np.zeros((h, w), bool)
+                        mask[cy1:cy2, cx1:cx2] = np.asarray(m) > 127
                     if box[2] - box[0] >= 2 and box[3] - box[1] >= 2:
                         print(f"[Colab VLM] '{semantic_target}' box {[round(b) for b in box]} "
                               f"(SAM IoU {res.get('mask_score')}, {res.get('inference_time_ms', 0)}ms)")
@@ -297,7 +336,7 @@ class OverheadVisualGrounding:
             return None
 
         prompt = f"""You are a high-precision robotic vision system for an SO-101 manipulator.
-You are given a {w}x{h} overhead top-down camera view of a tabletop workspace.
+You are given a {send_w}x{send_h} overhead top-down camera view of a tabletop workspace.
 Target object to locate: "{semantic_target}"
 
 Locate the target object ("{semantic_target}") resting on the table.
@@ -329,7 +368,7 @@ Return ONLY valid JSON:
                 try:
                     response = client.models.generate_content(
                         model=m_name,
-                        contents=[pil_img, prompt],
+                        contents=[vlm_img, prompt],
                         config=types.GenerateContentConfig(
                             temperature=0.0,
                             response_mime_type="application/json",
@@ -379,7 +418,7 @@ Return ONLY valid JSON:
             print(f"[VLM Grounding] Full-frame box returned (undetected): {box}")
             return None
         scale = 1.0 if max(box) <= 1.0 else 1000.0
-        box_xyxy = [xmin / scale * w, ymin / scale * h, xmax / scale * w, ymax / scale * h]
+        box_xyxy = to_full([xmin / scale * send_w, ymin / scale * send_h, xmax / scale * send_w, ymax / scale * send_h])
         return self._pose_from_box(img_rgb, box_xyxy, target_desc, source="Gemini")
 
     def locate_target(

@@ -678,11 +678,14 @@ This project implements a **Hierarchical System 1 / System 2 Architecture**:
 - **Root Causes**:
   1. *Wrong box format for Qwen*: the `/ground` prompt asked Qwen for Gemini's `[ymin, xmin, ymax, xmax]` order. Qwen is trained to output `bbox_2d` as `[x1, y1, x2, y2]`, so asking for another order invites swapped axes. Qwen3-VL gives 0 to 1000 relative coordinates while Qwen2.5-VL gives pixels of its resized input, and the client guessed the scale from the numbers.
   2. *A box is not a pose*: a VLM box is usually a few pixels loose, and at 3.5 mm per pixel on the overhead camera the box center lands 6 to 13 mm off. A box also carries no orientation, so the VLM's yaw was a guess. That matters for the pen and for cube faces against the 55.2 mm jaw.
+  3. *Objects are tiny in the frame*: found in the first real Colab run. The camera sits 3 m up, so a cube is about 12 px wide in the 512 px image and the whole workspace is a strip about 90 by 210 px in the middle. Qwen's cube boxes came out about twice the cube's area, it answered `[]` for "soda can on the table" in 8 of 10 scenes, and once it boxed the can's red top as the "red cube", 187 mm from the real cube. From straight above, the sim's can shows its red label texture as a red disc, and the grey pen looked more like a "can" to Qwen.
 - **Fix Applied**:
   - *Native Qwen format*: `/ground` now asks for `[{"bbox_2d": [x1, y1, x2, y2], "label": ...}]` and converts to image pixels on the server. Qwen3-VL is scaled from 0 to 1000, and Qwen2.5-VL from its resized input size taken from `image_grid_thw`. The VLM is no longer asked for yaw or confidence.
   - *SAM 2 on the box*: the Colab server also loads SAM 2.1 large, about 0.9 GB next to Qwen3-VL on the L4, and returns a mask for the box. If SAM fails to load, `/ground` still returns boxes.
   - *Same geometry for every mask*: the contour code from the HSV path, centroid plus a rotated rectangle for yaw with the cube folded to 90 degrees, is now `_contour_pose()`. It runs on HSV, SAM 2 and GrabCut masks alike. The mask is clipped to the slightly grown box so a leak onto a neighbour or the arm is cut off.
   - *Fallback without SAM*: the Gemini path, or a server without SAM, segments locally with OpenCV GrabCut started from the box. The box center with yaw 0 is the last resort and prints a warning.
+  - *Workspace zoom*: before grounding, the frame is cropped to the perception sector, 216 by 86 px, and enlarged to the server's 512 by 512 pixel budget, which gives objects about 3.8 times more pixels per side. The box and the SAM mask are mapped back to the full frame. The crop also leaves out most of the yellow arm.
+  - *Describe what the camera sees*: the queries are now "red square cube" and "red soda can seen from above". Naming the can's color is what found it, and saying "square" kept the red cube query off the round can.
 - **Results**: Offline check over 10 seeds, 50 objects. Boxes came from MuJoCo's segmentation render, grown by 2 pixels and jittered by up to 3 pixels per side to stand in for VLM box error. Ground truth was used only for scoring.
 
   | Method | Cube position, median | Pen position, median | Can position, median | Yaw error, median | Misses |
@@ -694,7 +697,18 @@ This project implements a **Hierarchical System 1 / System 2 Architecture**:
   | True object mask | 2.2 to 2.6 mm | 3.9 mm | 2.5 mm | 0.3 to 1.1 degrees | 0/50 |
 
   SAM 2 matches the true mask, so the remaining 2 to 4 mm comes from projecting onto a single table plane, not from segmentation. The server's box parser was checked on fenced, bare, empty and multi-box outputs, and both coordinate conventions map to the same pixels.
-- **Open**: The Qwen box stage has not yet been run end to end on Colab, so real VLM box error is still unmeasured. GrabCut matched SAM 2 here because the sim has flat colors on a plain table, and SAM 2 should matter more on real camera images. Tall objects still carry parallax from the flat-table projection, and a depth image from MuJoCo or a RealSense would remove it.
+
+  End to end on Colab, Qwen3-VL 8B and SAM 2.1 large on an L4, same 10 seeds, with the Gemini fallback turned off so a Qwen miss counts as a miss:
+
+  | Setup | Qwen box overlap with true box, median | Position, median | Worst position | Cube yaw, median | Misses |
+  |---|---|---|---|---|---|
+  | Full frame, old wording, SAM 2 | 0.45 to 0.53 cubes, 0 can | 1.8 to 3.7 mm | 187 mm | 2.6 to 3.9 degrees | 8/50 |
+  | Zoomed, new wording, box center | 0.64 to 0.77 | 4.1 to 8.0 mm | 26.6 mm | 20 to 32 degrees | 0/50 |
+  | Zoomed, new wording, GrabCut | 0.64 to 0.77 | 1.8 to 3.0 mm | 5.5 mm | 0.3 to 1.2 degrees | 0/50 |
+  | Zoomed, new wording, SAM 2 | 0.64 to 0.77 | 2.4 to 3.7 mm | 5.9 mm | 1.6 to 1.8 degrees | 0/50 |
+
+  Pen yaw with the zoomed SAM 2 path stays at 0.4 degrees median. Each object takes about 2.9 s in Qwen and 0.33 s in SAM 2. Grounding runs once per object at the park pose and is cached, so this cost is paid once per step, not inside the 20 Hz control loop.
+- **Open**: GrabCut matched or beat SAM 2 here because the sim has flat colors on a plain white table, and SAM 2 should matter more on real camera images with texture and clutter. The object wording still has to describe how the object looks from above, which the task planner could supply per object instead of the fixed mapping in `ground_target_vlm()`. Tall objects still carry parallax from the flat-table projection, and a depth image from MuJoCo or a RealSense would remove it. `--perception` still defaults to `hsv`, which misses the pen and can.
 
 ---
 
@@ -703,7 +717,8 @@ This project implements a **Hierarchical System 1 / System 2 Architecture**:
 | File | Status | Description |
 |---|---|---|
 | [`colab/vlm_server.py`](file:///c:/MyFiles/UMN%20Notes/CSCI%205551/discriminative-decision-vla/colab/vlm_server.py) | **Modified** | Ch. 48: `/ground` uses Qwen's native `bbox_2d` format, converts to pixels on the server, and returns a SAM 2 mask; shared `run_vlm()` helper for `/ground` and `/generate`. |
-| [`src/controllers/primitive_controller.py`](file:///c:/MyFiles/UMN%20Notes/CSCI%205551/discriminative-decision-vla/src/controllers/primitive_controller.py) | **Modified** | Ch. 48: `_contour_pose()` shared by HSV and mask grounding, `_pose_from_box()` with SAM 2 mask, GrabCut fallback and box clipping; VLM yaw no longer used. |
+| [`src/controllers/primitive_controller.py`](file:///c:/MyFiles/UMN%20Notes/CSCI%205551/discriminative-decision-vla/src/controllers/primitive_controller.py) | **Modified** | Ch. 48: `_contour_pose()` shared by HSV and mask grounding, `_pose_from_box()` with SAM 2 mask, GrabCut fallback and box clipping; VLM yaw no longer used; workspace zoom via `workspace_crop()` and `table_to_pixel()`; appearance-based object queries. |
+| [`colab/launch_vlm.py`](file:///c:/MyFiles/UMN%20Notes/CSCI%205551/discriminative-decision-vla/colab/launch_vlm.py) | **Modified** | Ch. 48: banner names SAM 2; prefers Windows OpenSSH so the launcher also works from Git Bash. |
 | [`src/planning/colab_vlm_client.py`](file:///c:/MyFiles/UMN%20Notes/CSCI%205551/discriminative-decision-vla/src/planning/colab_vlm_client.py) | **Modified** | Ch. 48: `ground()` takes `segment` and documents the box and mask response. |
 | [`src/environments/objects.py`](file:///c:/MyFiles/UMN%20Notes/CSCI%205551/discriminative-decision-vla/src/environments/objects.py) | **Created** | `PenObject` and `SodaCanObject` mesh objects; `SpacedSectorSampler` with capsule footprints, a 50 mm minimum gap, and a robot-stand keep-out. |
 | [`src/environments/assets/`](file:///c:/MyFiles/UMN%20Notes/CSCI%205551/discriminative-decision-vla/src/environments/assets/) | **Created** | `pen.xml` with textured YCB marker visual and hex collision prism; `soda_can.xml` with slimmed robosuite can and original label; meshes and textures. |

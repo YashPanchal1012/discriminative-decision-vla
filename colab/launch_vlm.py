@@ -28,6 +28,13 @@ REMOTE_ENDPOINT_FILE = "/content/vlm_endpoint.txt"
 LOCAL_RUN_SCRIPT = os.path.join(os.path.dirname(__file__), "run_server.sh")
 REMOTE_RUN_SCRIPT = "/content/run_server.sh"
 
+# `colab ssh` hands OpenSSH a Windows-path ProxyCommand. Under Git Bash, Git's own ssh comes first on PATH,
+# runs that command through bash, and strips its backslashes, so the remote step fails. Prefer Windows OpenSSH.
+if sys.platform == "win32":
+    _win_ssh = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "OpenSSH")
+    if os.path.isfile(os.path.join(_win_ssh, "ssh.exe")):
+        os.environ["PATH"] = _win_ssh + os.pathsep + os.environ.get("PATH", "")
+
 
 def run_cmd(cmd, check=True, capture=True, timeout=30):
     """Executes a command and returns stripped output."""
