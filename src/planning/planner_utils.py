@@ -62,10 +62,12 @@ def save_dual_camera_snapshot(
     img_top: Image.Image,
     query_id: int,
     plans_dir: Optional[str] = None,
+    kind: str = "plan",
 ) -> str:
     """
     Stitches sideview and birdview camera frames into a 1024x512 canvas
     and writes it to disk for inspection and logging.
+    `kind` labels the query ("plan" or "decision") in the filename.
     Returns the absolute path to the saved file.
     """
     if plans_dir is None:
@@ -77,6 +79,6 @@ def save_dual_camera_snapshot(
     canvas = Image.new("RGB", (1024, 512))
     canvas.paste(img_side, (0, 0))
     canvas.paste(img_top, (512, 0))
-    dual_path = os.path.join(plans_dir, f"plan_{query_id}_dual.png")
+    dual_path = os.path.join(plans_dir, f"{query_id:03d}_{kind}_dual.png")
     canvas.save(dual_path)
     return dual_path

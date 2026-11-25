@@ -26,13 +26,15 @@ discriminative-decision-vla/
 ├── .gitignore                          # Clean repository filter rules
 ├── README.md                           # Project documentation & setup guide
 ├── robosuite/                          # Editable source of Robosuite with SO-101 support
+├── data/
+│   └── runs/<timestamp>/               # One folder per live planner run (gitignored)
+│       ├── session.txt                 # Terminal output of the run
+│       └── NNN_{plan,decision}_dual.png # Stitched Side + Birdview snapshot per query
 └── src/
     ├── config.py                       # Centralized physical thresholds, tolerances, and gains
     ├── so101_interactive_planner.py    # Real-time Robosuite session + VLM planning + Laya decision
     ├── test_so101.py                   # Standalone 5-DOF joint teleoperation script
     ├── data/
-    │   ├── interactive_plans/          # Stitched Side + Birdview snapshots from live planner
-    │   ├── session_logs/               # Exported terminal session text logs (.txt)
     │   └── test_scenes/                # Standardized 6-scene benchmark dataset
     │       ├── scenes_metadata.json    # Ground-truth labels & robot telemetry
     │       ├── scene_*_dual.png        # Stitched Side + Birdview snapshots
@@ -154,8 +156,10 @@ python test_so101.py
 Run a live Robosuite session with the full pipeline (Colab VLM → Laya → arm):
 
 ```bash
-python src/so101_interactive_planner.py --backend colab --colab_url <URL> --perception vlm --auto --log_file
+python src/so101_interactive_planner.py --backend colab --colab_url <URL> --perception vlm --auto
 ```
+
+Each run saves its terminal output (`session.txt`) and every dual-camera snapshot into its own folder, `data/runs/<YYYYMMDD_HHMMSS>/`.
 
 *(Available backends: `--backend colab` (default), `--backend gemini`, or `--backend none` for manual physics testing.)*
 
@@ -165,13 +169,14 @@ python src/so101_interactive_planner.py --backend colab --colab_url <URL> --perc
 - `--perception`: Visual grounding mode (`hsv`, `vlm`, `hybrid`)
 - `--env`: Tabletop layout (`single` for 1 cube, `multi` for 5 objects)
 - `--auto`: Closed-loop autonomous execution of winner primitives
-- `--log_file`: Export terminal output to `.txt` (use `--log_file` alone to auto-timestamp into `data/session_logs/`)
+- `--run_name`: Label appended to the run folder name (e.g. `--run_name pen_trial3` → `data/runs/20261124_193944_pen_trial3/`)
+- `--no_log`: Skip `session.txt` (snapshots are still saved to the run folder)
 
 ### Key Capabilities
 - **Continuous 20 FPS Physics:** The simulation runs uninterrupted in an infinite horizon session (`horizon=10_000_000`).
 - **Non-Blocking Asynchronous VLM Worker:** When querying the model, inference runs in a background thread (`ThreadPoolExecutor`). The 3D viewer maintains a responsive 20 FPS frame rate without freezing or stuttering.
 - **Plan-Driven Execution:**
-  - Press **`Numpad 5`** (or **`P`**): With no plan yet, locates all objects, captures both views and asks the VLM for a skill plan. With a plan, runs one perception → Laya → guard cycle and proposes the next step (executed automatically with `--auto`, or with **`X`** / Enter). Snapshots are saved to `data/interactive_plans/plan_X_dual.png`.
+  - Press **`Numpad 5`** (or **`P`**): With no plan yet, locates all objects, captures both views and asks the VLM for a skill plan. With a plan, runs one perception → Laya → guard cycle and proposes the next step (executed automatically with `--auto`, or with **`X`** / Enter). Snapshots are saved to the run folder as `NNN_plan_dual.png` / `NNN_decision_dual.png`, numbered by query.
   - Press **`T`**: Type a new task instruction (e.g. *"Put the green cube to the left of the red cube"*); the current plan is discarded and the VLM replans.
   - Keys **`1`–`5`** set a default pick-and-lift instruction for that object; reset (**`Q`** / Numpad .) also clears the plan and all cached object positions.
 

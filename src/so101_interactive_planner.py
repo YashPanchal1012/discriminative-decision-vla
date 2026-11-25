@@ -84,6 +84,8 @@ class DualTeeLogger:
         os.makedirs(os.path.dirname(os.path.abspath(filepath)), exist_ok=True)
         self.terminal = sys.stdout
         self.log_file = open(filepath, "a", encoding="utf-8")
+        self.log_file.write(f"===== Session started {time.strftime('%Y-%m-%d %H:%M:%S')} =====\n")
+        self.log_file.write(f"Command: python {' '.join(sys.argv)}\n\n")
         print(f"[Logger] Exporting session terminal logs to: {os.path.abspath(filepath)}")
 
     def write(self, message):
@@ -94,6 +96,17 @@ class DualTeeLogger:
     def flush(self):
         self.terminal.flush()
         self.log_file.flush()
+
+    # Libraries (tqdm, transformers, input()) query these on sys.stdout/sys.stderr.
+    def isatty(self):
+        return self.terminal.isatty()
+
+    def fileno(self):
+        return self.terminal.fileno()
+
+    @property
+    def encoding(self):
+        return getattr(self.terminal, "encoding", "utf-8")
 
     def close(self):
         try:
@@ -183,26 +196,29 @@ def main():
         help="Target perception method: 'hsv', 'vlm', or 'hybrid'",
     )
     parser.add_argument(
-        "--log_file",
+        "--run_name",
         type=str,
-        nargs="?",
-        const="auto",
         default=None,
-        help="Path to export terminal output (.txt). Pass without argument for auto timestamped file in data/session_logs/",
+        help="Optional label appended to this run's folder name (data/runs/<timestamp>_<run_name>/)",
+    )
+    parser.add_argument(
+        "--no_log",
+        action="store_true",
+        help="Do not save terminal output to session.txt in the run folder (snapshots are still saved)",
     )
     args = parser.parse_args()
 
-    # Session Terminal Output Logger Setup
+    # Per-run output folder: terminal log + dual-camera snapshots
+    run_folder = time.strftime("%Y%m%d_%H%M%S") + (f"_{args.run_name}" if args.run_name else "")
+    run_dir = os.path.join(REPO_ROOT, "data", "runs", run_folder)
+    os.makedirs(run_dir, exist_ok=True)
+
     tee_logger = None
-    if args.log_file is not None:
-        if args.log_file == "auto":
-            timestamp = time.strftime("%Y%m%d_%H%M%S")
-            log_path = os.path.join(REPO_ROOT, "data", "session_logs", f"session_{timestamp}.txt")
-        else:
-            log_path = os.path.abspath(args.log_file)
-        tee_logger = DualTeeLogger(log_path)
+    if not args.no_log:
+        tee_logger = DualTeeLogger(os.path.join(run_dir, "session.txt"))
         sys.stdout = tee_logger
         sys.stderr = tee_logger
+    print(f"[Run] Saving this run's outputs to: {run_dir}")
 
     # 1. Environment & Teleop
     env = create_environment(args.env)
@@ -335,7 +351,7 @@ def main():
         print(f"\n[Task Planning #{query_counter}] Instruction: '{instruction}'")
         object_poses = ground_objects()
         img_side, img_top = capture_views()
-        save_dual_camera_snapshot(img_side, img_top, query_counter)
+        save_dual_camera_snapshot(img_side, img_top, query_counter, plans_dir=run_dir, kind="plan")
         present = [o for o in available_objects if o in object_poses]
         q_id, inst = query_counter, instruction
 
@@ -363,7 +379,7 @@ def main():
         focus = OBJECT_CATALOG[focus_step.obj]["display"]
         reference = OBJECT_CATALOG[focus_step.reference]["display"] if focus_step.reference else None
         img_side, img_top = capture_views()
-        dual_path = save_dual_camera_snapshot(img_side, img_top, query_counter)
+        dual_path = save_dual_camera_snapshot(img_side, img_top, query_counter, plans_dir=run_dir, kind="decision")
         err_txt = ", ".join(f"{d}: {e:.1f}mm" for d, e in telemetry["planar_errors"].items())
         print(f"\n[Decision #{query_counter}] Expected step: {focus_step.key} | EEF Z={telemetry['eef_z']:.3f}m, "
               f"Gripper={telemetry['gripper_qpos']:.2f} | {err_txt} | Saved: {dual_path}")
@@ -539,6 +555,12 @@ def main():
 
     except KeyboardInterrupt:
         print("\nStopping interactive session...")
+
+    except Exception:
+        # Print the traceback while stderr is still teed, so crashes end up in the session log.
+        import traceback
+        traceback.print_exc()
+        raise SystemExit(1)
 
     finally:
         device.stop()

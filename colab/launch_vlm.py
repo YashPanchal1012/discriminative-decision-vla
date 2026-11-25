@@ -14,7 +14,9 @@ import sys
 import os
 import re
 import time
+import shutil
 import argparse
+import tempfile
 import subprocess
 
 
@@ -27,6 +29,21 @@ REMOTE_ENDPOINT_FILE = "/content/vlm_endpoint.txt"
 
 LOCAL_RUN_SCRIPT = os.path.join(os.path.dirname(__file__), "run_server.sh")
 REMOTE_RUN_SCRIPT = "/content/run_server.sh"
+
+# Colab reclaims a runtime once its Jupyter kernel has been idle for roughly 15-40 minutes. The server
+# runs as a plain process started over ssh, and neither ssh nor tunnel traffic counts as kernel activity,
+# so without this the VM (and the tunnel) vanished mid-session. This cell keeps the kernel busy and
+# printing while vlm_server.py is alive, then returns so a dead server does not hold the VM.
+# While it runs, any other `colab exec` on this session queues behind it; `colab ssh` is unaffected.
+KEEPALIVE_CODE = """
+import subprocess, time, datetime
+while subprocess.run(["pgrep", "-f", "[v]lm_server.py"], capture_output=True).returncode == 0:
+    print("keepalive", datetime.datetime.utcnow().strftime("%H:%M:%S UTC"), flush=True)
+    time.sleep(60)
+print("vlm_server.py is no longer running; keepalive exiting.", flush=True)
+"""
+KEEPALIVE_CODE_FILE = os.path.join(tempfile.gettempdir(), "vlm_keepalive.py")
+KEEPALIVE_LOG = os.path.join(tempfile.gettempdir(), "vlm_keepalive.log")
 
 # `colab ssh` hands OpenSSH a Windows-path ProxyCommand. Under Git Bash, Git's own ssh comes first on PATH,
 # runs that command through bash, and strips its backslashes, so the remote step fails. Prefer Windows OpenSSH.
@@ -82,6 +99,38 @@ def get_status():
     print(out)
 
 
+def start_keepalive():
+    """Starts the kernel heartbeat cell through a detached local `colab exec` and confirms it is running.
+
+    The local process may exit later (laptop sleep, network drop); the cell keeps running in the kernel.
+    """
+    with open(KEEPALIVE_CODE_FILE, "w") as f:
+        f.write(KEEPALIVE_CODE)
+    colab_exe = shutil.which("colab") or "colab"
+    flags = 0
+    if sys.platform == "win32":
+        flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+    with open(KEEPALIVE_LOG, "w") as log:
+        subprocess.Popen(
+            [colab_exe, "exec", "-s", SESSION_NAME, "-f", KEEPALIVE_CODE_FILE, "--timeout", "0"],
+            stdin=subprocess.DEVNULL,
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            creationflags=flags,
+            start_new_session=(sys.platform != "win32"),
+        )
+    for _ in range(30):
+        time.sleep(2.0)
+        with open(KEEPALIVE_LOG, errors="replace") as f:
+            text = f.read()
+        if "keepalive" in text:
+            print(f"  Kernel keep-alive running (local log: {KEEPALIVE_LOG}).")
+            return True
+    print(f"  [Warning] Keep-alive did not confirm within 60 s; Colab may reclaim the VM after ~20 min idle.\n"
+          f"  Local log: {KEEPALIVE_LOG}")
+    return False
+
+
 def launch():
     print("=" * 65)
     print(f"  Colab VLM Foundation Server Manager ({SESSION_NAME})")
@@ -109,6 +158,7 @@ def launch():
     # spawning the server, which takes minutes, so stream its output instead of capturing it.
     print(f"[Step 3/4] Launching Qwen3-VL + SAM 2 and Cloudflare tunnel on remote node...")
     run_cmd(f"colab ssh -s {SESSION_NAME} -- bash {REMOTE_RUN_SCRIPT}", capture=False, timeout=900)
+    start_keepalive()
 
     # 4. Retrieve tunnel URL
     print(f"[Step 4/4] Waiting for public Cloudflare tunnel endpoint...")
