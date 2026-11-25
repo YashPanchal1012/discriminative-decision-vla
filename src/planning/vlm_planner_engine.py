@@ -94,6 +94,7 @@ class VLMPlannerEngine:
         self.vlm_model = vlm_model
         self.colab_url = colab_url or os.environ.get("COLAB_VLM_URL")
         self._colab_client = None
+        self.model_id = vlm_model if backend == "gemini" else None  # Colab: reported by the server's /health
         self._init_backend()
 
     def _init_backend(self):
@@ -120,6 +121,7 @@ class VLMPlannerEngine:
                 from planning.colab_vlm_client import ColabVLMClient
             self._colab_client = ColabVLMClient(endpoint_url=self.colab_url)
             health = self._colab_client.check_health()
+            self.model_id = health.get("model_id") or "unknown"
             print(
                 f"[Planner Init] Colab VLM server at {self.colab_url} -> "
                 f"status={health.get('status')}, model={health.get('model_id', 'unknown')}"

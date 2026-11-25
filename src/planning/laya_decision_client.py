@@ -31,6 +31,8 @@ class LayaDecisionClient:
             self.device = device
 
         self.model_name = model_name
+        # Recorded in experiment logs (src/evaluation) to tell checkpoints apart
+        self.model_id = "convaiinnovations/laya" + ("" if model_name == "english" else f"/{model_name}")
         print(f"[LayaDecisionClient] Initializing Laya Router on {self.device} (model: {self.model_name})...")
 
         # Explicitly configure router with target model to prevent unexpected downloads

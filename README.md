@@ -30,6 +30,9 @@ discriminative-decision-vla/
 │   └── runs/<timestamp>/               # One folder per live planner run (gitignored)
 │       ├── session.txt                 # Terminal output of the run
 │       └── NNN_{plan,decision}_dual.png # Stitched Side + Birdview snapshot per query
+├── results/                            # Structured experiment results (committed)
+│   ├── runs/<timestamp>/               # run.json (models, config, git) + events.jsonl per run
+│   └── summary.{csv,tex}               # Model-comparison tables from src/evaluation/summarize.py
 └── src/
     ├── config.py                       # Centralized physical thresholds, tolerances, and gains
     ├── so101_interactive_planner.py    # Real-time Robosuite session + VLM planning + Laya decision
@@ -48,6 +51,9 @@ discriminative-decision-vla/
     │   └── assets/                     # Pen and soda can MJCF, meshes, and label texture
     ├── teleop/
     │   └── interactive_keyboard.py     # Conflict-free Numpad teleoperation driver
+    ├── evaluation/
+    │   ├── results_logger.py           # Per-run structured log (run.json + events.jsonl)
+    │   └── summarize.py                # Aggregates runs into CSV / LaTeX / Markdown tables
     └── planning/
         ├── vlm_planner_engine.py       # System 2 VLM perception (Colab / Gemini)
         ├── progression_guard.py        # Physical sanity verification & arbitration
@@ -171,6 +177,24 @@ Each run saves its terminal output (`session.txt`) and every dual-camera snapsho
 - `--auto`: Closed-loop autonomous execution of winner primitives
 - `--run_name`: Label appended to the run folder name (e.g. `--run_name pen_trial3` → `data/runs/20261124_193944_pen_trial3/`)
 - `--no_log`: Skip `session.txt` (snapshots are still saved to the run folder)
+- `--seed`: Scene placement seed (`--env multi`). The k-th reset in a session gives the same layout in every run, so models can be compared on paired scenes
+- `--max_cycles`: End an episode as `timeout` after this many perception/decision cycles (0 = no limit)
+- `--tags`, `--notes`: Labels and a free-text note stored with the run's results, for filtering and grouping
+
+### Tracking Results Across Models
+Every session also writes a structured log to `results/runs/<run>/` (same folder name as `data/runs/<run>/`). Unlike `data/`, this folder is meant to be committed:
+- `run.json`: VLM model (as reported by the Colab server's `/health`), decision model, CLI args, git commit and dirty flag, scene seed, the full `CONFIG`, GPU.
+- `events.jsonl`: one line per `episode_start`, `grounding` (perceived vs. true object poses), `plan`, `decision` (perception, Laya probabilities and latency, who decided: Laya, rule fallback, or guard override), `execution`, `error`, `episode_end`.
+
+An episode starts with the first plan for an instruction and ends as `success` (DONE step), `timeout`, `reset`, `abandoned` (new target or instruction) or `interrupted` (session closed). Simulator ground truth is logged for scoring only and is never passed to the pipeline.
+
+To compare runs, e.g. the same 16 seeded scenes per model:
+```bash
+python src/so101_interactive_planner.py --backend colab --colab_url <url> --auto --seed 0 --max_cycles 25 --tags vlm-compare
+python src/evaluation/summarize.py --tag vlm-compare                          # group by VLM x decision model
+python src/evaluation/summarize.py --group-by vlm,decision,perception
+```
+This prints a Markdown table and writes `results/summary.csv` (all metrics) and `results/summary.tex` (booktabs table for the report, needs `\usepackage{booktabs}`). Success rates include 95% Wilson intervals because trial counts are small.
 
 ### Key Capabilities
 - **Continuous 20 FPS Physics:** The simulation runs uninterrupted in an infinite horizon session (`horizon=10_000_000`).

@@ -67,6 +67,15 @@ class ProgressionGuard:
         return ("step", pointer)
 
     @classmethod
+    def decision_source(cls, decision_res: Optional[Dict[str, Any]], actions: Dict[str, Action]) -> str:
+        """Who decides this cycle: 'laya', 'fallback_low_conf' or 'fallback_unavailable'."""
+        if isinstance(decision_res, dict) and decision_res.get("success") and decision_res.get("choice") in actions:
+            if decision_res.get("confidence", 0.0) >= cls.CONFIDENCE_THRESHOLD:
+                return "laya"
+            return "fallback_low_conf"
+        return "fallback_unavailable"
+
+    @classmethod
     def choose(
         cls,
         visual_state: Optional[Dict[str, Any]],
@@ -74,17 +83,17 @@ class ProgressionGuard:
         actions: Dict[str, Action],
         pointer: int,
     ) -> Action:
-        if isinstance(decision_res, dict) and decision_res.get("success") and decision_res.get("choice") in actions:
-            choice = decision_res["choice"]
-            conf = decision_res.get("confidence", 0.0)
-            if conf >= cls.CONFIDENCE_THRESHOLD:
-                print(f"  [Decision] Laya confident ({conf:.1%}) -> >>> {choice} <<<")
-                return actions[choice]
-            fallback = cls.rule_fallback(visual_state, pointer)
-            print(f"  [Decision] Laya low confidence ({conf:.1%} for {choice}) -> rule fallback {fallback}")
-            return fallback
+        source = cls.decision_source(decision_res, actions)
+        if source == "laya":
+            choice, conf = decision_res["choice"], decision_res.get("confidence", 0.0)
+            print(f"  [Decision] Laya confident ({conf:.1%}) -> >>> {choice} <<<")
+            return actions[choice]
         fallback = cls.rule_fallback(visual_state, pointer)
-        print(f"  [Decision] Laya unavailable -> rule fallback {fallback}")
+        if source == "fallback_low_conf":
+            print(f"  [Decision] Laya low confidence ({decision_res.get('confidence', 0.0):.1%} for "
+                  f"{decision_res['choice']}) -> rule fallback {fallback}")
+        else:
+            print(f"  [Decision] Laya unavailable -> rule fallback {fallback}")
         return fallback
 
     # --------------------------------------------------------------------------

@@ -36,6 +36,7 @@ import os
 import sys
 import time
 import argparse
+import dataclasses
 from concurrent.futures import ThreadPoolExecutor
 from typing import Optional, Any, List, Dict, Tuple
 import numpy as np
@@ -70,6 +71,7 @@ from planning import (
     build_decision_options,
 )
 from controllers.primitive_controller import SO101PrimitiveController, OverheadVisualGrounding
+from evaluation import RunLogger, git_info, host_info
 import robosuite as suite
 from robosuite.controllers import load_part_controller_config
 
@@ -115,8 +117,29 @@ class DualTeeLogger:
             pass
 
 
-def create_environment(env_type: str = "multi"):
-    """Configures and instantiates the Robosuite simulation environment for SO-101."""
+def redact_argv(argv: List[str], secret_flags: Tuple[str, ...]) -> List[str]:
+    """Copy of argv with the values of `secret_flags` replaced (handles '--flag value' and '--flag=value')."""
+    out, hide_next = [], False
+    for a in argv:
+        if hide_next:
+            out.append("<redacted>")
+            hide_next = False
+        elif a in secret_flags:
+            out.append(a)
+            hide_next = True
+        elif a.split("=", 1)[0] in secret_flags and "=" in a:
+            out.append(a.split("=", 1)[0] + "=<redacted>")
+        else:
+            out.append(a)
+    return out
+
+
+def create_environment(env_type: str = "multi", seed: Optional[int] = None):
+    """Configures and instantiates the Robosuite simulation environment for SO-101.
+
+    With `seed`, the multi-object scene sequence is reproducible: the k-th reset of a session
+    produces the same layout in every run, so different models can be compared on paired scenes.
+    """
     joint_config = load_part_controller_config(default_controller="JOINT_POSITION")
     joint_config["gripper"] = {"type": "GRIP"}
     joint_config["kp_limits"] = [CONFIG.KP_MIN, CONFIG.KP_MAX]
@@ -140,9 +163,12 @@ def create_environment(env_type: str = "multi"):
 
     if env_type == "multi":
         from environments.multi_object_lift import MultiObjectLift
-        print("[Robosuite] Launching Multi-Object Lift simulation (Red/Green/Blue cubes, Yellow Pen, Soda Can)...")
-        return MultiObjectLift(**common_kwargs)
+        print("[Robosuite] Launching Multi-Object Lift simulation (Red/Green/Blue cubes, Yellow Pen, Soda Can)"
+              + (f" with scene seed {seed}..." if seed is not None else " with unseeded scenes..."))
+        return MultiObjectLift(placement_seed=seed, **common_kwargs)
     else:
+        if seed is not None:
+            print("[Robosuite] Warning: --seed only applies to --env multi; the single-cube Lift scene is unseeded.")
         print("[Robosuite] Launching Lift simulation with SO-101 arm (Single Red Cube)...")
         return suite.make(env_name="Lift", **common_kwargs)
 
@@ -206,6 +232,14 @@ def main():
         action="store_true",
         help="Do not save terminal output to session.txt in the run folder (snapshots are still saved)",
     )
+    # Experiment tracking (structured results in results/runs/<run>/, summarized by src/evaluation/summarize.py)
+    parser.add_argument("--seed", type=int, default=None,
+                        help="Scene placement seed (multi env) so different models see the same scene sequence")
+    parser.add_argument("--max_cycles", type=int, default=0,
+                        help="End an episode as TIMEOUT after this many perception/decision cycles (0 = no limit)")
+    parser.add_argument("--tags", type=str, default="",
+                        help="Comma-separated labels for grouping results, e.g. 'baseline,pick'")
+    parser.add_argument("--notes", type=str, default="", help="Free-text note stored with this run's results")
     args = parser.parse_args()
 
     # Per-run output folder: terminal log + dual-camera snapshots
@@ -221,7 +255,7 @@ def main():
     print(f"[Run] Saving this run's outputs to: {run_dir}")
 
     # 1. Environment & Teleop
-    env = create_environment(args.env)
+    env = create_environment(args.env, args.seed)
     site_id = env.sim.model.site_name2id("gripper0_right_grip_site")
     gripper_joint_idx = 5
     if hasattr(env, "robots") and len(env.robots) > 0:
@@ -264,6 +298,32 @@ def main():
         except Exception as e:
             print(f"[Laya Decision Layer] Failed to initialize: {e}")
 
+    # 4. Structured experiment log (one folder per run, same name as the snapshot folder)
+    results = RunLogger(os.path.join(REPO_ROOT, "results", "runs", run_folder), {
+        "run_name": args.run_name,
+        "tags": [t.strip() for t in args.tags.split(",") if t.strip()],
+        "notes": args.notes,
+        # results/ is committed: never store the API key or the (private, short-lived) tunnel URL
+        "command": redact_argv(sys.argv, ("--api_key", "--colab_url")),
+        "args": {k: v for k, v in vars(args).items() if k not in ("api_key", "colab_url")},
+        "env": args.env,
+        "seed": args.seed,
+        "perception": args.perception,
+        "auto": args.auto,
+        "max_cycles": args.max_cycles,
+        "vlm": {"backend": args.backend, "model": planner.model_id if planner else None},
+        "decision": {
+            "backend": args.decision_backend,
+            "active": laya_client is not None,
+            "model": laya_client.model_id if laya_client else None,
+            "confidence_threshold": CONFIG.SYS1_CONFIDENCE_THRESHOLD,
+        },
+        "git": git_info(REPO_ROOT),
+        "host": host_info(),
+        "config": dataclasses.asdict(CONFIG),
+        "snapshots_dir": os.path.relpath(run_dir, REPO_ROOT),
+    })
+
     print_session_banner()
 
     # ------------------------------------------------------------------
@@ -283,6 +343,7 @@ def main():
     executor = ThreadPoolExecutor(max_workers=1)
     active_job: Optional[Tuple[str, Any]] = None  # ("plan" | "decide", future)
     query_counter = 0
+    scene_index = 0                               # resets since start; with --seed, (seed, scene_index) names a layout
 
     def sync_keyboard():
         device.sync_qpos(
@@ -313,6 +374,28 @@ def main():
 
     def object_xy() -> Dict[str, Tuple[float, float]]:
         return {k: (v[0], v[1]) for k, v in object_poses.items()}
+
+    def sim_ground_truth() -> Dict[str, Any]:
+        """
+        Simulator truth for the results log ONLY (grounding error, offline labelling).
+        Never passed to the VLM, Laya, the guard or the controller.
+        """
+        objects = {}
+        for name in available_objects:
+            for body in (f"{name}_main", "cube_main"):
+                try:
+                    bid = env.sim.model.body_name2id(body)
+                except Exception:
+                    continue
+                objects[name] = [round(float(v), 4) for v in env.sim.data.body_xpos[bid]]
+                break
+        eef = env.sim.data.site_xpos[site_id]
+        return {"eef_xyz": [round(float(v), 4) for v in eef], "objects": objects}
+
+    def action_label(act: Optional[Tuple[str, int]]) -> Optional[str]:
+        if act is None:
+            return None
+        return plan.steps[act[1]].key if act[0] == "step" and plan is not None else act[0].upper()
 
     def telemetry_for(step_indices: List[int]) -> Dict[str, Any]:
         eef = env.sim.data.site_xpos[site_id].copy()
@@ -349,7 +432,19 @@ def main():
             return
         query_counter += 1
         print(f"\n[Task Planning #{query_counter}] Instruction: '{instruction}'")
+        if not results.in_episode:
+            results.start_episode(instruction, seed=args.seed, scene_index=scene_index)
         object_poses = ground_objects()
+        truth = sim_ground_truth()["objects"]
+        results.log(
+            "grounding",
+            query=query_counter,
+            perceived={k: [round(v[0], 4), round(v[1], 4), round(v[2], 4)] for k, v in object_poses.items()},
+            error_mm={k: round(float(np.linalg.norm(np.array(v[:2]) - np.array(truth[k][:2]))) * 1000.0, 1)
+                      for k, v in object_poses.items() if k in truth},
+            missing=[o for o in available_objects if o not in object_poses],
+            ground_truth=truth,
+        )
         img_side, img_top = capture_views()
         save_dual_camera_snapshot(img_side, img_top, query_counter, plans_dir=run_dir, kind="plan")
         present = [o for o in available_objects if o in object_poses]
@@ -371,6 +466,12 @@ def main():
         if active_job is not None:
             print("\n[Planner] A query is already running in background! Please wait for it to finish.")
             return
+        if args.max_cycles and results.episode_count("decision") >= args.max_cycles:
+            print(f"\n[Results] Episode reached --max_cycles={args.max_cycles} decisions without finishing.")
+            results.end_episode("timeout", max_cycles=args.max_cycles)
+            return
+        if not results.in_episode:  # continuing an existing plan after success/timeout: count it as a new attempt
+            results.start_episode(instruction, seed=args.seed, scene_index=scene_index, resumed_plan=True)
         query_counter += 1
         criteria, actions = build_decision_options(plan, pointer)
         window = [i for kind, i in actions.values() if kind == "step"]
@@ -384,17 +485,27 @@ def main():
         print(f"\n[Decision #{query_counter}] Expected step: {focus_step.key} | EEF Z={telemetry['eef_z']:.3f}m, "
               f"Gripper={telemetry['gripper_qpos']:.2f} | {err_txt} | Saved: {dual_path}")
         print(f"             Options for Laya: {list(criteria)}")
-        q_id, inst = query_counter, instruction
+        inst = instruction
+        ctx = {
+            "query": query_counter,
+            "pointer": pointer,
+            "expected_step": focus_step.key,
+            "options": list(criteria),
+            "telemetry": telemetry,
+            "ground_truth": sim_ground_truth(),
+            "snapshot": os.path.relpath(dual_path, REPO_ROOT) if dual_path else None,
+        }
 
         def _job():
             t0 = time.time()
             perception = planner.perceive(img_side, img_top, inst, focus, reference)
+            ctx["perception_latency_s"] = round(time.time() - t0, 3)
             decision = None
             if perception.get("visual_state") and laya_client and laya_client.is_healthy():
                 decision = laya_client.decide_action_primitive(
                     perception.get("visual_state", {}), perception.get("reasoning", {}), telemetry, criteria
                 )
-            return perception, decision, actions, time.time() - t0, q_id
+            return perception, decision, actions, time.time() - t0, ctx
 
         active_job = ("decide", executor.submit(_job))
 
@@ -404,14 +515,18 @@ def main():
         kind, idx = act
         if kind == "replan":
             print("\n[Execution] REPLAN requested: discarding current plan.")
+            results.log("execution", action="replan", success=True)
             plan = None
             auto_trigger_pending = bool(args.auto)
             return False
         if kind == "recover":
             st = plan.steps[min(pointer, len(plan.steps) - 1)]
             print(f"\n[Execution] RECOVER: reopening and re-acquiring the {st.obj}...")
+            t0 = time.time()
             res = controller.recovery_reopen()
             print(f"[Execution] Result: {res}\n")
+            results.log("execution", action="recover", object=st.obj, success=bool(res.get("success", True)),
+                        duration_s=round(time.time() - t0, 2), result=res)
             object_poses.pop(st.obj, None)          # object may have moved: re-locate it on the next APPROACH
             approach = ProgressionGuard._sibling(plan, min(pointer, len(plan.steps) - 1), "APPROACH")
             pointer = approach if approach is not None else 0
@@ -420,8 +535,12 @@ def main():
 
         st = plan.steps[idx]
         print(f"\n[Execution] Step {idx}: >>> {st.key} <<<")
+        t0 = time.time()
         res = controller.execute_step(st, object_poses, color_of)
         print(f"[Execution] Result: {res}\n")
+        results.log("execution", action="step", index=idx, step=st.key, kind=st.kind,
+                    success=bool(res.get("success")), duration_s=round(time.time() - t0, 2), result=res,
+                    ground_truth=sim_ground_truth())
         sync_keyboard()
         if res.get("success"):
             pointer = idx + 1
@@ -432,6 +551,7 @@ def main():
                 print("\n" + "=" * 65)
                 print(f"  [TASK COMPLETE] '{plan.instruction}' ({plan.summary()})")
                 print("=" * 65 + "\n")
+                results.end_episode("success")
                 return True
         else:
             pointer = idx
@@ -445,6 +565,8 @@ def main():
             action = device.get_action()
             if action is None:
                 print("\n[Simulator] Manual reset triggered...")
+                results.end_episode("reset")
+                scene_index += 1
                 obs = env.reset()
                 device.reset_state()
                 plan, pointer, pending_action = None, 0, None
@@ -458,6 +580,7 @@ def main():
             # 2. Target switching: sets a default pick-and-lift instruction (multi-object only)
             new_target = device.check_target_switch()
             if new_target is not None and args.env != "single":
+                results.end_episode("abandoned", reason="target switched")
                 instruction = format_instruction(new_target)
                 plan, pointer, pending_action = None, 0, None
                 print(f"\n[Target Switched] Instruction: '{instruction}' (press P to plan)\n")
@@ -475,16 +598,40 @@ def main():
                             pointer, pending_action = 0, None
                             print(f"[Task Planning #{q_id}] VLM latency {elapsed:.2f}s")
                             print_task_plan(plan, str(data.get("reasoning", "")))
+                            results.log("plan", query=q_id, instruction=inst, valid=True,
+                                        latency_s=round(elapsed, 3), skills=data.get("steps"),
+                                        steps=[st.key for st in plan.steps], warnings=list(plan.warnings))
                             auto_trigger_pending = bool(args.auto)
                         except PlanError as e:
                             print(f"\n[Task Planning #{q_id}] Plan rejected: {e}")
                             if data.get("_raw"):
                                 print(f"             Raw VLM output: {data['_raw']}")
+                            results.log("plan", query=q_id, instruction=inst, valid=False,
+                                        latency_s=round(elapsed, 3), error=str(e),
+                                        skills=data.get("steps"), raw=data.get("_raw"))
                             auto_trigger_pending = False
                     else:
-                        perception, decision, actions, elapsed, q_id = fut.result()
+                        perception, decision, actions, elapsed, ctx = fut.result()
+                        q_id = ctx["query"]
+                        laya_rec = None
+                        if decision is not None:
+                            laya_rec = {k: decision.get(k) for k in
+                                        ("success", "choice", "confidence", "probabilities", "latency_ms", "error", "model")}
+                        decision_log = dict(
+                            ctx,
+                            cycle_latency_s=round(elapsed, 3),
+                            perception={
+                                "ok": bool(perception and perception.get("visual_state")),
+                                "latency_s": ctx.get("perception_latency_s"),
+                                "visual_state": (perception or {}).get("visual_state"),
+                                "reasoning": (perception or {}).get("reasoning"),
+                            },
+                            laya=laya_rec,
+                        )
+                        decision_log.pop("perception_latency_s", None)
                         if not perception or not perception.get("visual_state"):
                             print(f"\n[Planner Warning] Query #{q_id} returned no usable visual_state. Pausing auto-execution.")
+                            results.log("decision", **decision_log, source=None, chosen=None, final=None)
                             auto_trigger_pending = False
                         else:
                             print_plan_banner(perception, decision, elapsed, q_id)
@@ -496,7 +643,11 @@ def main():
                                 object_xy(),
                                 controller.get_gripper_load(),
                             )
-                            label = plan.steps[verified[1]].key if verified[0] == "step" else verified[0].upper()
+                            label = action_label(verified)
+                            results.log("decision", **decision_log,
+                                        source=ProgressionGuard.decision_source(decision, actions),
+                                        chosen=action_label(chosen), final=label,
+                                        guard_override=(chosen != verified))
                             if args.auto:
                                 print(f"[AUTO EXECUTION] >>> {label} <<<")
                                 done = execute_action(verified)
@@ -508,6 +659,7 @@ def main():
                                 print(f"  >>> Next Action: [{label}] (Press 'X' or Enter to execute) <<<\n")
                 except Exception as e:
                     print(f"\n[Planner Error] Query failed: {e}")
+                    results.log("error", job=job_kind, error=f"{type(e).__name__}: {e}")
                     auto_trigger_pending = False
 
             # 4. Manual execution trigger ('X' / Enter / Numpad +)
@@ -530,6 +682,7 @@ def main():
             if device.check_prompt_trigger():
                 print("\n[Custom Prompt] Enter a task instruction (or press Enter for the default):")
                 custom_text = input("Task > ").strip()
+                results.end_episode("abandoned", reason="new instruction")
                 instruction = custom_text or format_instruction(args.target_color)
                 plan, pointer, pending_action = None, 0, None
                 submit_planning()
@@ -563,6 +716,7 @@ def main():
         raise SystemExit(1)
 
     finally:
+        results.close()
         device.stop()
         executor.shutdown(wait=False)
         env.close()

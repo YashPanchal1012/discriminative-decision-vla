@@ -710,12 +710,33 @@ This project implements a **Hierarchical System 1 / System 2 Architecture**:
   Pen yaw with the zoomed SAM 2 path stays at 0.4 degrees median. Each object takes about 2.9 s in Qwen and 0.33 s in SAM 2. Grounding runs once per object at the park pose and is cached, so this cost is paid once per step, not inside the 20 Hz control loop.
 - **Open**: GrabCut matched or beat SAM 2 here because the sim has flat colors on a plain white table, and SAM 2 should matter more on real camera images with texture and clutter. The object wording still has to describe how the object looks from above, which the task planner could supply per object instead of the fixed mapping in `ground_target_vlm()`. Tall objects still carry parallax from the flat-table projection, and a depth image from MuJoCo or a RealSense would remove it. `--perception` still defaults to `hsv`, which misses the pen and can.
 
+### Challenge 49: Comparing VLM and Decision Models Needs Structured, Paired Results
+- **Problem**: Before swapping the VLM (Qwen3-VL-8B vs. Qwen3.5 / Molmo2) or fine-tuning Laya, there was no way to compare configurations. Each run left only `session.txt` and snapshots in the gitignored `data/runs/`, so success rates, Laya confidence, fallback rates and latencies had to be read back out of terminal text, and nothing recorded which model or commit produced a run.
+- **Root Causes**:
+  1. *No run metadata*: the VLM served on Colab was known only from a startup print, and Laya's checkpoint, the `CONFIG` thresholds and the git state were not saved with the results.
+  2. *No episode boundary*: the session loop has no notion of a trial, so a success, a manual reset after a stuck arm and a target switch all looked the same.
+  3. *Unpaired scenes and unbounded loops*: the planner never passed `placement_seed` (Ch. 46), so two models were tested on different scenes, and a model that keeps choosing the wrong option could loop forever instead of failing.
+  4. *Hidden arbitration*: `ProgressionGuard.choose()` only printed whether Laya, the low-confidence rule fallback or a guard override made the final call, which is the main System 1 metric.
+- **Fix Applied**:
+  - `src/evaluation/results_logger.py` writes `results/runs/<run>/run.json` (VLM model from the server's `/health`, Laya model id, CLI args, git commit and dirty flag, seed, full `CONFIG`, GPU) and an append-only `events.jsonl` with `episode_start`, `grounding`, `plan`, `decision`, `execution`, `error` and `episode_end`. `results/` is committed, unlike `data/`.
+  - Episodes run from the first plan for an instruction to `success` (DONE step), `timeout`, `reset`, `abandoned` or `interrupted`.
+  - `--seed` passes `placement_seed` so the k-th reset gives the same layout in every run. `--max_cycles` turns a stuck episode into a `timeout`.
+  - `ProgressionGuard.decision_source()` names who decided ('laya', 'fallback_low_conf', 'fallback_unavailable'), and each `decision` event stores Laya's full distribution and latency, the chosen and guard-verified actions, and the telemetry.
+  - Simulator truth (object and EEF poses) is logged under `ground_truth` for scoring grounding error and for labelling decisions offline. It is never passed to the VLM, Laya or the controller (takeaway #1).
+  - `src/evaluation/summarize.py` groups runs (default VLM × decision model; also perception, tags, commit) and writes `results/summary.csv`, a booktabs `results/summary.tex`, and a Markdown table. Success rates carry 95% Wilson intervals because trials are few.
+- **Results**: Verified offline with synthetic runs: the summarizer produced correct counts and Wilson intervals (2/4 → 15–85%), skipped a crash-truncated last line, escaped `%` and `_` in LaTeX, and serialized numpy and NaN values. `decision_source()` matches `choose()` in all three cases. The live loop compiles but has not yet been run end to end with the new logging on Colab.
+
 ---
 
 ## 3. Summary of Created & Modified Files
 
 | File | Status | Description |
 |---|---|---|
+| [`src/evaluation/results_logger.py`](file:///c:/MyFiles/UMN%20Notes/CSCI%205551/discriminative-decision-vla/src/evaluation/results_logger.py) | **Created** | Ch. 49: `RunLogger` writing `run.json` + `events.jsonl` per run, episode tracking, git and host info. |
+| [`src/evaluation/summarize.py`](file:///c:/MyFiles/UMN%20Notes/CSCI%205551/discriminative-decision-vla/src/evaluation/summarize.py) | **Created** | Ch. 49: aggregates `results/runs/*` into CSV, LaTeX and Markdown comparison tables with Wilson intervals. |
+| [`src/so101_interactive_planner.py`](file:///c:/MyFiles/UMN%20Notes/CSCI%205551/discriminative-decision-vla/src/so101_interactive_planner.py) | **Modified** | Ch. 49: structured results logging, episode boundaries, `--seed`, `--max_cycles`, `--tags`, `--notes`. |
+| [`src/planning/progression_guard.py`](file:///c:/MyFiles/UMN%20Notes/CSCI%205551/discriminative-decision-vla/src/planning/progression_guard.py) | **Modified** | Ch. 49: `decision_source()` shared by `choose()` and the results log. |
+| [`src/planning/vlm_planner_engine.py`](file:///c:/MyFiles/UMN%20Notes/CSCI%205551/discriminative-decision-vla/src/planning/vlm_planner_engine.py), [`src/planning/laya_decision_client.py`](file:///c:/MyFiles/UMN%20Notes/CSCI%205551/discriminative-decision-vla/src/planning/laya_decision_client.py) | **Modified** | Ch. 49: expose `model_id` for run metadata. |
 | [`colab/vlm_server.py`](file:///c:/MyFiles/UMN%20Notes/CSCI%205551/discriminative-decision-vla/colab/vlm_server.py) | **Modified** | Ch. 48: `/ground` uses Qwen's native `bbox_2d` format, converts to pixels on the server, and returns a SAM 2 mask; shared `run_vlm()` helper for `/ground` and `/generate`. |
 | [`src/controllers/primitive_controller.py`](file:///c:/MyFiles/UMN%20Notes/CSCI%205551/discriminative-decision-vla/src/controllers/primitive_controller.py) | **Modified** | Ch. 48: `_contour_pose()` shared by HSV and mask grounding, `_pose_from_box()` with SAM 2 mask, GrabCut fallback and box clipping; VLM yaw no longer used; workspace zoom via `workspace_crop()` and `table_to_pixel()`; appearance-based object queries. |
 | [`colab/launch_vlm.py`](file:///c:/MyFiles/UMN%20Notes/CSCI%205551/discriminative-decision-vla/colab/launch_vlm.py) | **Modified** | Ch. 48: banner names SAM 2; prefers Windows OpenSSH so the launcher also works from Git Bash. |
