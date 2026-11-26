@@ -17,6 +17,18 @@ except ImportError:
 
 from .state_record import build_state_record
 
+QUESTION_ID = "action_primitive"
+QUESTION_INSTRUCTIONS = (
+    "Using the measured gripper height, gripper servo state, planar errors to the target points, "
+    "and the camera observations, choose the option whose description matches the current "
+    "state of the robot and scene."
+)
+
+
+def build_questions(criteria: Dict[str, str]) -> Dict[str, Any]:
+    """Laya question block for one decision. Shared with the eval set (evaluation/label_decisions.py)."""
+    return {QUESTION_ID: {"type": "choice", "instructions": QUESTION_INSTRUCTIONS, "criteria": criteria}}
+
 
 class LayaDecisionClient:
     """Client for Laya ModernBERT System 1 Decision Model."""
@@ -61,19 +73,7 @@ class LayaDecisionClient:
         option is the right next action).
         """
         state_record = build_state_record(visual_state=visual_state, reasoning=reasoning, telemetry=telemetry)
-        active_criteria = criteria
-
-        questions = {
-            "action_primitive": {
-                "type": "choice",
-                "instructions": (
-                    "Using the measured gripper height, gripper servo state, planar errors to the target points, "
-                    "and the camera observations, choose the option whose description matches the current "
-                    "state of the robot and scene."
-                ),
-                "criteria": active_criteria,
-            }
-        }
+        questions = build_questions(criteria)
 
         t0 = time.perf_counter()
         try:
@@ -82,7 +82,7 @@ class LayaDecisionClient:
 
             # Extract answer details
             answers = raw_res.get("answers", {})
-            action_ans = answers.get("action_primitive", {})
+            action_ans = answers.get(QUESTION_ID, {})
             chosen_primitive = action_ans.get("choice", "UNKNOWN")
             probabilities = action_ans.get("probabilities", {})
             confidence = action_ans.get("answer_confidence", action_ans.get("confidence", 0.0))

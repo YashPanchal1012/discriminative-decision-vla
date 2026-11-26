@@ -521,6 +521,9 @@ class SO101PrimitiveController:
         self.ik_pitch_target: float = CONFIG.IK_PITCH_TARGET_RAD
         self.grasp_preshape_steps: int = CONFIG.GRASP_PRESHAPE_CLOSE_STEPS
         self.last_site_xy: Optional[Tuple[float, float]] = None  # grip_site XY target of the last vertical path
+        # Last gripper command sent (+1 open, -1 close, 0 hold). The planner's idle loop keeps sending it
+        # between decisions, so a pre-shaped jaw stays pre-shaped while the VLM thinks (log.md Ch. 53).
+        self.last_gripper_cmd: float = self.GRIPPER_OPEN
         self.cached_site_xy: Optional[Tuple[float, float]] = None
         self._ik_data = None  # Dedicated MjData copy for thread-safe IK without sim state mutation
 
@@ -555,6 +558,7 @@ class SO101PrimitiveController:
         action = np.zeros(self.env.action_dim)
         action[:5] = arm_qpos[:5]
         action[5] = gripper_cmd
+        self.last_gripper_cmd = float(gripper_cmd)
         obs, reward, done, info = self.env.step(action)
         if hasattr(self.env, "render") and getattr(self.env, "has_renderer", False):
             self.env.render()
@@ -690,6 +694,14 @@ class SO101PrimitiveController:
             self.step_action(q_des, gripper_cmd)
         for _ in range(settle_steps):
             self.step_action(target_q, gripper_cmd)
+
+    def forget_target(self):
+        """Drops every cached grounding and path, so the next APPROACH locates the object again."""
+        self.cached_target_xy = None
+        self.cached_site_xy = None
+        self.cached_waypoints = []
+        self.cached_place_waypoints = []
+        self.vision.clear_cache()
 
     def park(self):
         """Parks arm in safe clearance pose to open unobstructed overhead camera view."""
@@ -982,6 +994,9 @@ class SO101PrimitiveController:
         print("[Controller] Executing recovery reopen: opening jaws & clearing elevation...")
         q_hover = self.cached_waypoints[0] if self.cached_waypoints else self.Q_PARK
         self.move_to_q(q_hover, gripper_cmd=self.GRIPPER_OPEN, trajectory_steps=20, settle_steps=8)
+        # The object was dropped, knocked or never grasped, so it may have moved: the next APPROACH
+        # must locate it again instead of returning to the old spot (log.md Ch. 52)
+        self.forget_target()
 
         return {
             "success": True,
@@ -1175,13 +1190,6 @@ class SO101PrimitiveController:
         else:
             res = {"success": False, "error": f"Unknown primitive name '{primitive_name}'"}
 
-        # Invalidate target cache only after recovery reopen (which releases object and perturbs scene)
-        if name in ("RECOVERY_REOPEN",):
-            print(f"[Controller] Primitive '{name}' -> Invalidate cached target and clear visual cache.")
-            self.cached_target_xy = None
-            self.cached_site_xy = None
-            self.cached_waypoints = []
-            self.vision.clear_cache()
-
+        # recovery_reopen() itself drops the cached target (forget_target), for every caller
         res["execution_time_s"] = float(time.time() - t0)
         return res

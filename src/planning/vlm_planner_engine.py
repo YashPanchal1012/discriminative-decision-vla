@@ -190,8 +190,12 @@ class VLMPlannerEngine:
         """
         One perception pass with respect to `focus_object` (display name, e.g. "red cube").
         Returns {"reasoning": {...}, "visual_state": {..., "focus_object": ...}} or {} on failure.
+
+        `instruction` is kept for the call signature but left out of the prompt: with "Lift the blue cube" in
+        context, Qwen reported CLAMPED / LIFTED_WITH_OBJECT for a parked arm (log.md Ch. 54). Perception
+        describes what the cameras show; the task belongs to the planner.
         """
-        context = f'Task Instruction: "{instruction}"\nFOCUS OBJECT: the {focus_object}'
+        context = f"FOCUS OBJECT: the {focus_object}"
         if reference_object:
             context += f"\nReference object (mention its position relative to the focus object): the {reference_object}"
         raw = self._generate(img_side, img_top, f"{PERCEPTION_SYSTEM_PROMPT}\n\n{context}\nDescribe the scene in valid JSON.")

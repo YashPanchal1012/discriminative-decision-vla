@@ -11,8 +11,13 @@ Aggregates results/runs/*/ (written by RunLogger) into model-comparison tables f
 Prints a Markdown table and writes results/summary.csv (all metrics) and results/summary.tex
 (booktabs table for the report).
 
-Episode success rate = successes / attempted episodes, where an attempted episode executed at
-least one action. Episodes that end in reset, timeout, abandoned or interrupted count as failures.
+Episode success rate = verified successes / attempted episodes, where an attempted episode executed
+at least one action. A success is verified when the live loop reported it AND the simulator's final
+state does what the instruction asked (evaluation/task_check.py: object lifted, or placed upright on
+the requested side). Reported successes that fail the check are counted as false successes.
+Episodes that end in reset, timeout, abandoned or interrupted count as failures.
+
+Needs the project environment (task_check imports the planning package).
 """
 import argparse
 import csv
@@ -22,7 +27,14 @@ import json
 import math
 import os
 from collections import defaultdict
+import sys
 from typing import Any, Dict, List, Optional, Tuple
+
+SRC_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+if SRC_DIR not in sys.path:
+    sys.path.insert(0, SRC_DIR)
+
+from evaluation.task_check import check_episode  # noqa: E402
 
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 DEFAULT_RESULTS_DIR = os.path.join(REPO_ROOT, "results")
@@ -107,6 +119,7 @@ def wilson(successes: int, n: int, z: float = 1.96) -> Tuple[Optional[float], Op
 def summarize_group(runs: List[Tuple[Dict, List[Dict]]]) -> Dict[str, Any]:
     episodes: Dict[Tuple[str, int], Dict[str, Any]] = {}
     plans, decisions, executions, groundings = [], [], [], []
+    probes = 0
 
     for meta, events in runs:
         rid = meta.get("run_id")
@@ -114,25 +127,42 @@ def summarize_group(runs: List[Tuple[Dict, List[Dict]]]) -> Dict[str, Any]:
             key = (rid, ev.get("episode"))
             kind = ev.get("event")
             if ev.get("episode") is not None:
-                ep = episodes.setdefault(key, {"outcome": None, "executions": 0, "recover": 0, "replan": 0})
+                ep = episodes.setdefault(key, {"outcome": None, "executions": 0, "recover": 0, "replan": 0,
+                                               "instruction": None, "plan": None, "rest": None, "final": None})
             if kind == "episode_end":
                 ep["outcome"] = ev.get("outcome")
                 ep["duration_s"] = ev.get("duration_s")
+                ep["instruction"] = ev.get("instruction")
+                if ev.get("final_truth"):
+                    ep["final"] = ev["final_truth"]
             elif kind == "plan":
                 plans.append(ev)
+                if ev.get("episode") is not None and ev.get("valid"):
+                    ep["plan"] = ev.get("plan")
             elif kind == "decision":
-                decisions.append(ev)
+                if ev.get("perturbation"):
+                    probes += 1   # probe decisions are never executed; keep them out of the episode metrics
+                else:
+                    decisions.append(ev)
             elif kind == "grounding":
                 groundings.append(ev)
+                if ev.get("episode") is not None and ep["rest"] is None:
+                    ep["rest"] = ev.get("ground_truth")   # resting positions at the first plan
             elif kind == "execution":
                 executions.append(ev)
                 if ev.get("episode") is not None:
+                    if ev.get("ground_truth"):
+                        ep["last_truth"] = ev["ground_truth"]   # runs before episode_end logged final_truth
                     ep["executions"] += 1
                     if ev.get("action") in ("recover", "replan"):
                         ep[ev["action"]] += 1
 
     attempted = [e for e in episodes.values() if e["executions"] > 0]
-    succ = [e for e in attempted if e["outcome"] == "success"]
+    for e in attempted:
+        e["check"] = check_episode(e["instruction"] or "", e["plan"], e["final"] or e.get("last_truth"), e["rest"])
+    claimed = [e for e in attempted if e["outcome"] == "success"]
+    # A reported success whose final state could not be checked (no ground truth logged) still counts
+    succ = [e for e in claimed if e["check"].get("ok") is not False]
     lo, hi = wilson(len(succ), len(attempted))
 
     # Decision layer
@@ -167,6 +197,10 @@ def summarize_group(runs: List[Tuple[Dict, List[Dict]]]) -> Dict[str, Any]:
         "success_rate": rate(len(succ), len(attempted)),
         "success_ci_lo": lo,
         "success_ci_hi": hi,
+        "claimed_successes": len(claimed),
+        "false_successes": len(claimed) - len(succ),
+        "unchecked_successes": sum(1 for e in claimed if e["check"].get("ok") is None),
+        "task_done_unclaimed": sum(1 for e in attempted if e["outcome"] != "success" and e["check"].get("ok")),
         "timeouts": sum(1 for e in attempted if e["outcome"] == "timeout"),
         "exec_per_success": mean([e["executions"] for e in succ]),
         "recover_per_ep": mean([e["recover"] for e in attempted]),
@@ -178,6 +212,7 @@ def summarize_group(runs: List[Tuple[Dict, List[Dict]]]) -> Dict[str, Any]:
         "grounding_err_mean_mm": mean(ground_mm),
         "grounding_missed": sum(len(g.get("missing") or []) for g in groundings),
         "decisions": len(decisions),
+        "probe_decisions": probes,
         "perception_fail_rate": rate(len(decisions) - len(perceived), len(decisions)),
         "perception_latency_p50_s": percentile(perc_s, 0.5),
         "laya_error_rate": rate(len(with_laya) - len(laya_ok), len(with_laya)),
@@ -191,6 +226,9 @@ def summarize_group(runs: List[Tuple[Dict, List[Dict]]]) -> Dict[str, Any]:
         "labelled_decisions": len(labelled),
         "laya_label_acc": rate(sum(1 for d in labelled if (d.get("laya") or {}).get("choice") == d["label"]), len(labelled)),
         "final_label_acc": rate(sum(1 for d in labelled if d["final"] == d["label"]), len(labelled)),
+        "_episodes": [{"run": k[0], "episode": k[1], "instruction": e["instruction"], "outcome": e["outcome"],
+                       "check": e["check"]} for k, e in sorted(episodes.items(), key=lambda kv: (str(kv[0][0]), kv[0][1] or 0))
+                      if e in attempted],
     }
 
 
@@ -216,6 +254,7 @@ def success_cell(s: Dict[str, Any]) -> str:
 # (header, formatter) for the compact Markdown / LaTeX tables; formatters return plain text
 COMPACT_COLUMNS = [
     ("Success", success_cell),
+    ("False success", lambda s: str(s["false_successes"]) if s["episodes"] else "-"),
     ("Plan valid", lambda s: fmt_pct(s["plan_valid_rate"])),
     ("Decisions", lambda s: str(s["decisions"])),
     ("Laya accepted", lambda s: fmt_pct(s["laya_accept_rate"])),
@@ -262,6 +301,18 @@ def write_outputs(rows: List[Tuple[Tuple[str, ...], Dict[str, Any]]], group_by: 
     print(f"\nWrote {os.path.relpath(csv_path, REPO_ROOT)} (all metrics) and {os.path.relpath(tex_path, REPO_ROOT)}")
 
 
+def print_episodes(rows: List[Tuple[Tuple[str, ...], Dict[str, Any]]]) -> None:
+    for key, s in rows:
+        print("\n" + " / ".join(key))
+        print("| Run | Ep | Instruction | Reported | Sim check |")
+        print("|---|---|---|---|---|")
+        for e in s["_episodes"]:
+            ok = {True: "ok", False: "FAIL", None: "?"}[e["check"].get("ok")]
+            print(f"| {e['run']} | {e['episode']} | {e['instruction']} | {e['outcome']} | "
+                  f"{ok}: {e['check'].get('reason')} |")
+    print()
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="Summarize logged runs into model-comparison tables.")
     ap.add_argument("--results-dir", default=DEFAULT_RESULTS_DIR)
@@ -269,6 +320,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                     help=f"Comma-separated keys from: {', '.join(GROUP_KEYS)}")
     ap.add_argument("--tag", default=None, help="Only include runs with this tag")
     ap.add_argument("--runs", default=None, help="Glob on run folder names, e.g. '20261125_*'")
+    ap.add_argument("--per-episode", action="store_true",
+                    help="Also print every episode's reported outcome next to the simulator check")
     args = ap.parse_args(argv)
 
     group_by = [g.strip() for g in args.group_by.split(",") if g.strip()]
@@ -286,6 +339,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         groups[tuple(str(GROUP_KEYS[g](meta)) for g in group_by)].append((meta, events))
 
     rows = [(key, summarize_group(groups[key])) for key in sorted(groups)]
+    if args.per_episode:
+        print_episodes(rows)
+    rows = [(key, {k: v for k, v in s.items() if not k.startswith("_")}) for key, s in rows]
     write_outputs(rows, group_by, args.results_dir)
     return 0
 

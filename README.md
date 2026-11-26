@@ -32,6 +32,7 @@ discriminative-decision-vla/
 │       └── NNN_{plan,decision}_dual.png # Stitched Side + Birdview snapshot per query
 ├── results/                            # Structured experiment results (committed)
 │   ├── runs/<timestamp>/               # run.json (models, config, git) + events.jsonl per run
+│   ├── eval/decisions.jsonl            # Labelled decision eval set from src/evaluation/label_decisions.py
 │   └── summary.{csv,tex}               # Model-comparison tables from src/evaluation/summarize.py
 └── src/
     ├── config.py                       # Centralized physical thresholds, tolerances, and gains
@@ -53,7 +54,14 @@ discriminative-decision-vla/
     │   └── interactive_keyboard.py     # Conflict-free Numpad teleoperation driver
     ├── evaluation/
     │   ├── results_logger.py           # Per-run structured log (run.json + events.jsonl)
-    │   └── summarize.py                # Aggregates runs into CSV / LaTeX / Markdown tables
+    │   ├── summarize.py                # Aggregates runs into CSV / LaTeX / Markdown tables
+    │   ├── sim_truth.py                # Poses and jaw/table contacts, logged for labelling only
+    │   ├── oracle.py                   # Labels a decision from simulator truth
+    │   ├── task_check.py               # Did the episode really do the task? Scored from simulator truth
+    │   ├── perturbations.py            # Probe faults with exact save and restore (--perturb)
+    │   ├── label_decisions.py          # Logged decisions -> labelled Laya eval JSONL
+    │   ├── test_oracle.py              # Regression tests on recorded sim snapshots
+    │   └── test_task_check.py          # Tests for the episode success check
     └── planning/
         ├── vlm_planner_engine.py       # System 2 VLM perception (Colab / Gemini)
         ├── progression_guard.py        # Physical sanity verification & arbitration
@@ -180,21 +188,66 @@ Each run saves its terminal output (`session.txt`) and every dual-camera snapsho
 - `--seed`: Scene placement seed (`--env multi`). The k-th reset in a session gives the same layout in every run, so models can be compared on paired scenes
 - `--max_cycles`: End an episode as `timeout` after this many perception/decision cycles (0 = no limit)
 - `--tags`, `--notes`: Labels and a free-text note stored with the run's results, for filtering and grouping
+- `--instruction`: Task instruction; repeat the flag to cycle through several instructions across episodes
+- `--episodes`: Run this many episodes unattended (needs `--auto`), resetting to the next seeded layout after each success, timeout, rejected plan or step that runs three times in a row without progress, then exit
+- `--no_keyboard`: Do not listen to the keyboard. The listener hears keys typed in every window, so use this for unattended runs
+- `--perturb`, `--perturb_max`, `--perturb_faults`: Probe decisions for the eval set, see below
 
 ### Tracking Results Across Models
 Every session also writes a structured log to `results/runs/<run>/` (same folder name as `data/runs/<run>/`). Unlike `data/`, this folder is meant to be committed:
 - `run.json`: VLM model (as reported by the Colab server's `/health`), decision model, CLI args, git commit and dirty flag, scene seed, the full `CONFIG`, GPU.
 - `events.jsonl`: one line per `episode_start`, `grounding` (perceived vs. true object poses), `plan`, `decision` (perception, Laya probabilities and latency, who decided: Laya, rule fallback, or guard override), `execution`, `error`, `episode_end`.
 
-An episode starts with the first plan for an instruction and ends as `success` (DONE step), `timeout`, `reset`, `abandoned` (new target or instruction) or `interrupted` (session closed). Simulator ground truth is logged for scoring only and is never passed to the pipeline.
+An episode starts with the first plan for an instruction and ends as `success` (DONE step), `timeout`, `reset`, `abandoned` (new target or instruction) or `interrupted` (session closed). `episode_end` also stores the final simulator state. Simulator ground truth is logged for scoring only and is never passed to the pipeline.
+
+The summary only counts a success that the simulator confirms (`src/evaluation/task_check.py`): for a pick, the object is in the gripper at least 25 mm up; for a place, it is released, still upright, and on the requested side of the reference. A reported success that fails this check shows up in the "False success" column, and `--per-episode` prints the check for every episode.
+
+Unattended runs (`--episodes`) freeze the physics while a VLM query is pending, so the decision applies to the state the VLM saw and VLM latency does not change the outcome.
 
 To compare runs, e.g. the same 16 seeded scenes per model:
 ```bash
 python src/so101_interactive_planner.py --backend colab --colab_url <url> --auto --seed 0 --max_cycles 25 --tags vlm-compare
 python src/evaluation/summarize.py --tag vlm-compare                          # group by VLM x decision model
 python src/evaluation/summarize.py --group-by vlm,decision,perception
+python src/evaluation/summarize.py --tag bench --per-episode                 # reported outcome vs. sim check per episode
 ```
 This prints a Markdown table and writes `results/summary.csv` (all metrics) and `results/summary.tex` (booktabs table for the report, needs `\usepackage{booktabs}`). Success rates include 95% Wilson intervals because trial counts are small.
+
+### Labelled Decision Eval Set
+Every logged decision can be labelled from simulator truth, so Laya can be scored without hand-labelling:
+```bash
+python src/evaluation/label_decisions.py --tag eval-live   # writes results/eval/decisions.jsonl
+python -m pytest src/evaluation/test_oracle.py             # labeller regression tests
+```
+The labeller rebuilds the plan from the true object positions and works out which step actually matches the scene from jaw contacts, the servo angle and object heights. It then maps that step onto the options Laya was shown: redo the previous step, the current step, the next step, RECOVER or REPLAN. Each row uses Laya's `{state, questions, expected, tags}` format with the exact state record from the run, so the same file scores zero-shot Laya, a fine-tuned checkpoint and the rule fallback. States close to a threshold are tagged `ambiguous`. The script also prints the class balance and how often the VLM's perception fields matched the truth.
+
+Nominal runs mostly produce "continue with the current step" decisions, so `--perturb` adds probe decisions for the rarer cases. Before a decision, with the given chance, the planner saves the whole simulator state, injects one fault, logs one perception and decision cycle on the faulted scene, and restores the saved state exactly. The probed decision is never executed, so episodes, success rates and same-seed comparisons are unaffected. The faults are a step done but not recorded, jaws reopened after GRASP, arm raised after DESCEND, jaws closed empty, object dropped in transport, object moved 6 to 10 cm, and the reference knocked off the table, which aim for the next step, redo, RECOVER and REPLAN. The label still comes from simulator truth, not from the fault. A full collection run looks like this, on seeds that are never used for training data:
+```bash
+python src/so101_interactive_planner.py --backend colab --colab_url <url> --perception vlm --auto \
+    --episodes 30 --max_cycles 25 --seed 200 --no_keyboard --perturb 0.3 --perturb_max 3 --tags eval-live \
+    --instruction "Put the red cube to the right of the blue cube" --instruction "Pick up the soda can"
+python src/evaluation/label_decisions.py --tag eval-live
+```
+
+### Collecting Laya Training Data
+Training rows come from the same pipeline and labeller as the eval set, on separate seeds, with a new random task each episode and much denser probes. The simulator runs headless on the laptop, so there is no window to steal focus and no keyboard listener, and only the VLM runs on Colab:
+```bash
+python colab/launch_vlm.py --gpu A100          # or G4 / L4 when A100s are unavailable
+python src/so101_interactive_planner.py --backend colab --colab_url <url> --perception vlm --decision_backend none \
+    --headless --auto --episodes 500 --random_instructions --seed 1000 --max_cycles 25 \
+    --perturb 1.0 --perturb_max 12 --perturb_per_step 2 --snapshots jpg --tags train
+python src/evaluation/label_decisions.py --tag train --exclude-ambiguous \
+    --disjoint-from results/eval/decisions.jsonl --out results/train/decisions.jsonl
+python colab/launch_vlm.py --stop
+```
+- `--decision_backend none`: Laya is not needed to collect its own training data. The rule fallback and the guard drive the arm, and the labels come from simulator truth.
+- `--random_instructions`: a pick or pick-and-place task over all objects and relations, the same sequence for the same seed.
+- `--perturb 1.0 --perturb_per_step 2`: up to two probes at every step, each with a different fault, so the rare decisions are well represented.
+- `--snapshots jpg` keeps a 500-episode run to a few hundred MB instead of several GB.
+- Failed VLM queries are retried with a growing pause, up to `--max_errors` in a row, so a short tunnel drop does not end the run. Each event is written to disk as it happens, so stopping the run at any point keeps everything collected so far.
+- Use seeds of 1000 and up for training and lower seeds for evaluation, and pass `--disjoint-from` so no layout appears in both.
+- On an L4, an episode with these settings takes 2.6 to 3.8 minutes and gives about 15 labelled rows, about half of them probes. Each decision takes about 11 s, nearly all of it VLM perception, so 500 episodes take about 25 to 30 hours.
+- Keep the laptop awake while plugged in. A second collector with another `--seed` and `--run_name` uses the GPU better, since each collector spends part of every cycle simulating.
 
 ### Key Capabilities
 - **Continuous 20 FPS Physics:** The simulation runs uninterrupted in an infinite horizon session (`horizon=10_000_000`).

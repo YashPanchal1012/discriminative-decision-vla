@@ -1,13 +1,20 @@
 """
 colab/vlm_server.py
 
-FastAPI server hosting a Qwen VLM (VLM_MODEL_ID, default Qwen/Qwen3-VL-8B-Instruct) on a Colab GPU,
+FastAPI server hosting a VLM (VLM_MODEL_ID, default Qwen/Qwen3-VL-8B-Instruct) on a Colab GPU,
 plus SAM 2 (SAM2_MODEL_ID, default facebook/sam2.1-hiera-large; "none" disables it) for masks.
 Designed for execution on Google Colab Pro instances via google-colab-cli.
 
+Model families (picked from VLM_MODEL_ID):
+- qwen:  Qwen2.5-VL, Qwen3-VL and fine-tunes of them such as nvidia/Cosmos-Reason2-8B. Grounding asks
+         for a bbox_2d box.
+- molmo: allenai/Molmo2-* (trust_remote_code, transformers 4.57.1, see run_server.sh). Molmo points
+         rather than boxes, so /ground turns its point into a SAM 2 mask and returns the mask's box.
+Gated models (Cosmos) need HF_TOKEN in the environment; launch_vlm.py passes it from the local .env.
+
 Endpoints:
 - GET  /health   -> GPU memory allocation and model loading status
-- POST /ground   -> Open-vocabulary grounding: Qwen box in its native bbox_2d format, then a SAM 2 mask
+- POST /ground   -> Open-vocabulary grounding: a box (Qwen bbox_2d, or a Molmo point grown by SAM 2) + SAM 2 mask
 - POST /generate -> Generic images + prompt -> text (used for scene perception and task planning)
 
 Automated Cloudflare Tunnel:
@@ -35,7 +42,6 @@ from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 import uvicorn
 from transformers import AutoProcessor, AutoModelForImageTextToText
-from qwen_vl_utils import process_vision_info
 
 # Initialize FastAPI
 app = FastAPI(title="SO-101 VLA Qwen VLM Server", version="1.0.0")
@@ -49,6 +55,7 @@ app.add_middleware(
 
 # Global model state
 MODEL_ID = os.environ.get("VLM_MODEL_ID", "Qwen/Qwen3-VL-8B-Instruct")
+MODEL_FAMILY = "molmo" if "molmo" in MODEL_ID.lower() else "qwen"
 SAM2_MODEL_ID = os.environ.get("SAM2_MODEL_ID", "facebook/sam2.1-hiera-large")
 # Qwen2.5-VL was trained to output absolute pixels of its resized input; Qwen3-VL outputs 0..1000.
 BOX_COORDS = os.environ.get("VLM_BOX_COORDS") or ("absolute" if "qwen2.5" in MODEL_ID.lower() else "relative")
@@ -61,9 +68,23 @@ device = "cuda" if torch.cuda.is_available() else "cpu"
 
 def load_model():
     global model, processor
-    print(f"[VLM Server] Initializing model: {MODEL_ID} on device: {device}...")
+    print(f"[VLM Server] Initializing model: {MODEL_ID} ({MODEL_FAMILY} family) on device: {device}...")
     t0 = time.time()
-    
+
+    if MODEL_FAMILY == "molmo":
+        # Molmo ships its own modelling code and image cropping; the Qwen pixel limits do not apply.
+        # Its weights are stored in float32 (~20 GB for the 4B), so load in bfloat16 to fit an L4 next to SAM 2.
+        processor = AutoProcessor.from_pretrained(MODEL_ID, trust_remote_code=True)
+        model = AutoModelForImageTextToText.from_pretrained(
+            MODEL_ID,
+            trust_remote_code=True,
+            torch_dtype=torch.bfloat16 if device == "cuda" else torch.float32,
+            device_map="auto" if device == "cuda" else None,
+        ).eval()
+        allocated_gb = torch.cuda.memory_allocated() / (1024**3) if torch.cuda.is_available() else 0.0
+        print(f"[VLM Server] Model loaded in {time.time() - t0:.2f}s! GPU VRAM allocated: {allocated_gb:.2f} GB")
+        return
+
     # Load processor with max pixels configured for 512x512 low-latency
     min_pixels = 256 * 28 * 28
     max_pixels = 512 * 512
@@ -150,15 +171,43 @@ def health():
     return {
         "status": "ready" if model is not None else "loading",
         "model_id": MODEL_ID,
-        "box_coords": BOX_COORDS,
+        "model_family": MODEL_FAMILY,
+        "box_coords": BOX_COORDS if MODEL_FAMILY == "qwen" else "point_1000",
         "sam_model_id": SAM2_MODEL_ID if sam_model is not None else None,
         "device": device,
         "gpu": gpu_info,
     }
 
 
+THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL)
+
+
+def strip_thinking(text: str) -> str:
+    """Drops a <think>...</think> block (Cosmos-Reason2 writes one when asked to reason) so callers parse
+    only the answer. An unterminated block means the reasoning ran out of tokens: keep the text as is."""
+    return THINK_RE.sub("", text).strip()
+
+
 def run_vlm(messages: List[Dict[str, Any]], max_new_tokens: int, temperature: float):
     """Runs one chat turn through the VLM. Returns (output_text, processor_inputs)."""
+    gen_kwargs = {"max_new_tokens": max_new_tokens}
+    if temperature >= 0.01:
+        gen_kwargs.update(do_sample=True, temperature=temperature)
+    else:
+        gen_kwargs.update(do_sample=False)
+
+    if MODEL_FAMILY == "molmo":
+        # Molmo's processor takes PIL images straight from the chat messages and tokenizes in one call
+        inputs = processor.apply_chat_template(
+            messages, tokenize=True, add_generation_prompt=True, return_tensors="pt", return_dict=True
+        )
+        inputs = {k: (v.to(device) if hasattr(v, "to") else v) for k, v in inputs.items()}
+        with torch.inference_mode(), torch.autocast(device, dtype=torch.bfloat16, enabled=(device == "cuda")):
+            generated_ids = model.generate(**inputs, **gen_kwargs)
+        new_tokens = generated_ids[0, inputs["input_ids"].size(1):]
+        return processor.tokenizer.decode(new_tokens, skip_special_tokens=True).strip(), inputs
+
+    from qwen_vl_utils import process_vision_info
     text = processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
     image_inputs, video_inputs = process_vision_info(messages)
     inputs = processor(
@@ -168,12 +217,6 @@ def run_vlm(messages: List[Dict[str, Any]], max_new_tokens: int, temperature: fl
         padding=True,
         return_tensors="pt",
     ).to(device)
-
-    gen_kwargs = {"max_new_tokens": max_new_tokens}
-    if temperature >= 0.01:
-        gen_kwargs.update(do_sample=True, temperature=temperature)
-    else:
-        gen_kwargs.update(do_sample=False)
 
     with torch.no_grad():
         generated_ids = model.generate(**inputs, **gen_kwargs)
@@ -228,6 +271,13 @@ def box_to_pixels(box: List[float], image_size, inputs) -> List[float]:
     ]
 
 
+def encode_mask(mask) -> str:
+    """uint8 0/255 mask -> PNG base64."""
+    buf = io.BytesIO()
+    Image.fromarray(mask).save(buf, format="PNG")
+    return base64.b64encode(buf.getvalue()).decode("utf-8")
+
+
 def segment_box(image: Image.Image, box_xyxy: List[float]):
     """SAM 2 mask for one box prompt. Returns (mask_png_base64, predicted_iou)."""
     inputs = sam_processor(images=image, input_boxes=[[box_xyxy]], return_tensors="pt").to(device)
@@ -235,9 +285,91 @@ def segment_box(image: Image.Image, box_xyxy: List[float]):
         out = sam_model(**inputs, multimask_output=False)
     masks = sam_processor.post_process_masks(out.pred_masks.cpu(), inputs["original_sizes"])[0]
     mask = masks.reshape(-1, masks.shape[-2], masks.shape[-1])[0].numpy().astype("uint8") * 255
-    buf = io.BytesIO()
-    Image.fromarray(mask).save(buf, format="PNG")
-    return base64.b64encode(buf.getvalue()).decode("utf-8"), float(out.iou_scores.reshape(-1)[0])
+    return encode_mask(mask), float(out.iou_scores.reshape(-1)[0])
+
+
+def segment_point(image: Image.Image, point_xy: List[float]):
+    """SAM 2 mask for one positive point. A single point is ambiguous (object, its top face, the table),
+    so ask for SAM's three candidates and keep the one it scores highest. Returns (mask uint8 0/255, iou)."""
+    inputs = sam_processor(
+        images=image, input_points=[[[point_xy]]], input_labels=[[[1]]], return_tensors="pt"
+    ).to(device)
+    with torch.no_grad():
+        out = sam_model(**inputs, multimask_output=True)
+    masks = sam_processor.post_process_masks(out.pred_masks.cpu(), inputs["original_sizes"])[0]
+    masks = masks.reshape(-1, masks.shape[-2], masks.shape[-1])
+    scores = out.iou_scores.reshape(-1).float().cpu()
+    best = int(torch.argmax(scores))
+    return masks[best].numpy().astype("uint8") * 255, float(scores[best])
+
+
+POINT_TAG_RE = re.compile(r"<(?:points|tracks).*? coords=\"([0-9\t:;, .]+)\"/?>")
+POINT_TRIPLE_RE = re.compile(r"([0-9]+) ([0-9]{3,4}) ([0-9]{3,4})")
+POINT_XY_RE = re.compile(r"<point[^>]*?x\d*=\"([0-9.]+)\"[^>]*?y\d*=\"([0-9.]+)\"")
+
+
+def parse_molmo_points(text: str, image_size) -> List[List[float]]:
+    """Points in pixels from Molmo output. Molmo 2 writes <points coords="idx x y; ...">, x and y scaled
+    to 0..1000 (model card). The older Molmo <point x=".." y=".."> form uses 0..100 percent."""
+    w, h = image_size
+    pts = []
+    for coords in POINT_TAG_RE.findall(text):
+        for _, x, y in POINT_TRIPLE_RE.findall(coords):
+            pts.append([float(x) / 1000.0 * w, float(y) / 1000.0 * h])
+    if not pts:
+        for x, y in POINT_XY_RE.findall(text):
+            pts.append([float(x) / 100.0 * w, float(y) / 100.0 * h])
+    return [[min(max(px, 0.0), w - 1.0), min(max(py, 0.0), h - 1.0)] for px, py in pts]
+
+
+def ground_molmo(image: Image.Image, req: "GroundRequest", t0: float) -> Dict[str, Any]:
+    """Molmo grounding: point at the object, grow the point into a SAM 2 mask, return the mask's box so the
+    client (primitive_controller.ground_target_vlm) handles it exactly like a Qwen box + mask."""
+    import numpy as np
+    prompt = f"Point to the {req.target_description} in this overhead image of a tabletop."
+    messages = [{"role": "user", "content": [{"type": "image", "image": image}, {"type": "text", "text": prompt}]}]
+    output_text, _ = run_vlm(messages, req.max_new_tokens, req.temperature)
+    vlm_ms = round((time.time() - t0) * 1000, 2)
+    points = parse_molmo_points(output_text, image.size)
+    if not points:
+        return {"success": False, "error": "No point in model output", "raw_output": output_text,
+                "inference_time_ms": vlm_ms}
+
+    px, py = points[0]
+    w, h = image.size
+    half = 6.0   # box around the bare point when no usable mask: the client then falls back to GrabCut
+    box_xyxy = [max(px - half, 0.0), max(py - half, 0.0), min(px + half, w - 1.0), min(py + half, h - 1.0)]
+    result = {
+        "success": True,
+        "target": req.target_description,
+        "label": req.target_description,
+        "point_xy": [round(px, 2), round(py, 2)],
+        "box_xyxy": None,
+        "image_size": list(image.size),
+        "box_coords": "point_1000",
+        "mask_png_base64": None,
+        "mask_score": None,
+        "raw_output": output_text,
+        "vlm_time_ms": vlm_ms,
+    }
+    if sam_model is not None:
+        t1 = time.time()
+        try:
+            mask, score = segment_point(image, [px, py])
+            ys, xs = np.nonzero(mask)
+            # A mask over a quarter of the frame is the table or the arm, not a tabletop object
+            if len(xs) and len(xs) < 0.25 * w * h:
+                box_xyxy = [float(xs.min()), float(ys.min()), float(xs.max()), float(ys.max())]
+                if req.segment:
+                    result["mask_png_base64"], result["mask_score"] = encode_mask(mask), score
+            else:
+                result["mask_error"] = f"mask rejected ({len(xs)} px)"
+        except Exception as e:
+            result["mask_error"] = str(e)
+        result["sam_time_ms"] = round((time.time() - t1) * 1000, 2)
+    result["box_xyxy"] = [round(v, 2) for v in box_xyxy]
+    result["inference_time_ms"] = round((time.time() - t0) * 1000, 2)
+    return result
 
 
 @app.post("/ground")
@@ -251,6 +383,9 @@ def ground_target(req: GroundRequest):
     except Exception as e:
         raise HTTPException(status_code=400, detail=f"Invalid image_base64: {e}")
 
+    if MODEL_FAMILY == "molmo":
+        return ground_molmo(image, req, t0)
+
     # Qwen's native grounding format (bbox_2d = [x1, y1, x2, y2]); asking for another ordering
     # such as Gemini's [ymin, xmin, ymax, xmax] invites axis swaps.
     prompt = (
@@ -263,7 +398,7 @@ def ground_target(req: GroundRequest):
     output_text, inputs = run_vlm(messages, req.max_new_tokens, req.temperature)
     vlm_ms = round((time.time() - t0) * 1000, 2)
 
-    boxes = parse_qwen_boxes(output_text)
+    boxes = parse_qwen_boxes(strip_thinking(output_text))
     if not boxes:
         return {
             "success": False,
@@ -328,7 +463,7 @@ def generate(req: GenerateRequest):
 
     return {
         "success": True,
-        "text": output_text,
+        "text": strip_thinking(output_text),
         "inference_time_ms": round((time.time() - t0) * 1000, 2),
     }
 

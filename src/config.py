@@ -70,8 +70,11 @@ class SO101Config:
     GRIPPER_OPEN_CMD: float = 1.0            # Normalized command to open gripper
     GRIPPER_CLOSE_CMD: float = -1.0          # Normalized command to close gripper
     GRIPPER_CLAMP_MIN: float = -0.173        # Above this, gripper has stalled against an object (clamped)
-    GRIPPER_CLAMP_MAX: float = 0.800         # Below this and above min, object is in jaws
-    GRIPPER_OPEN_THRESHOLD: float = 0.800    # Above this, gripper is considered wide open
+    GRIPPER_CLAMP_MAX: float = 0.650         # Below this and above min, object is in jaws
+    GRIPPER_OPEN_THRESHOLD: float = 0.650    # At or above this, the jaws count as open (wide open or pre-shaped)
+                                             # Measured (log.md Ch. 51): open 1.745, pre-shaped 0.785, clamped cube
+                                             # 0.36-0.48, can -0.04, pen -0.173. Was 0.800, which put the pre-shaped
+                                             # jaw on the closed side. Keep GRASP_PRESHAPE_CLOSE_STEPS <= 5 (6 -> 0.593).
     GRIPPER_HOLD_LOAD_MIN: float = 0.5       # |servo load| (N*m) above this with jaws not open = holding an object
                                              # (measured: hex pen 0.90-1.08, cube/can 3.35, empty-closed 0.015, open 0.04;
                                              #  was 1.0 when the pen was a 14 mm box reading 2.2; log.md Ch. 47)

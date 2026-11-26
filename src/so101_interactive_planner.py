@@ -35,6 +35,7 @@ Controls:
 import os
 import sys
 import time
+import random
 import argparse
 import dataclasses
 from concurrent.futures import ThreadPoolExecutor
@@ -69,9 +70,13 @@ from planning import (
     parse_skills,
     expand_plan,
     build_decision_options,
+    build_state_record,
+    random_instruction,
 )
 from controllers.primitive_controller import SO101PrimitiveController, OverheadVisualGrounding
 from evaluation import RunLogger, git_info, host_info
+from evaluation.sim_truth import sim_ground_truth as read_sim_truth
+from evaluation.perturbations import FAULTS, ProbeContext, SimSnapshot, inject_fault
 import robosuite as suite
 from robosuite.controllers import load_part_controller_config
 
@@ -134,11 +139,12 @@ def redact_argv(argv: List[str], secret_flags: Tuple[str, ...]) -> List[str]:
     return out
 
 
-def create_environment(env_type: str = "multi", seed: Optional[int] = None):
+def create_environment(env_type: str = "multi", seed: Optional[int] = None, headless: bool = False):
     """Configures and instantiates the Robosuite simulation environment for SO-101.
 
     With `seed`, the multi-object scene sequence is reproducible: the k-th reset of a session
     produces the same layout in every run, so different models can be compared on paired scenes.
+    With `headless`, there is no viewer window; the cameras still render offscreen for the VLM.
     """
     joint_config = load_part_controller_config(default_controller="JOINT_POSITION")
     joint_config["gripper"] = {"type": "GRIP"}
@@ -149,7 +155,7 @@ def create_environment(env_type: str = "multi", seed: Optional[int] = None):
 
     common_kwargs = dict(
         robots="SO101",
-        has_renderer=True,            # Onscreen interactive GLFW window
+        has_renderer=not headless,   # Onscreen interactive GLFW window
         has_offscreen_renderer=True, # Offscreen dual-camera capture for VLM
         use_camera_obs=False,        # Keeps 20 FPS high-speed step loop
         camera_names=["sideview", "birdview"],
@@ -159,6 +165,9 @@ def create_environment(env_type: str = "multi", seed: Optional[int] = None):
         control_freq=20,
         horizon=10_000_000,          # Continuous interactive session
         controller_configs=controller_configs,
+        # Lift defaults to 0.02 rad of unseeded noise on the arm's start joints, so the same --seed gave
+        # different trajectories (4.5 mm apart after a pick). Off, same-seed runs repeat exactly (log.md Ch. 53).
+        initialization_noise=None,
     )
 
     if env_type == "multi":
@@ -240,7 +249,53 @@ def main():
     parser.add_argument("--tags", type=str, default="",
                         help="Comma-separated labels for grouping results, e.g. 'baseline,pick'")
     parser.add_argument("--notes", type=str, default="", help="Free-text note stored with this run's results")
+    # Unattended collection (labelled eval set, model comparisons)
+    parser.add_argument("--instruction", action="append", default=None,
+                        help="Task instruction; repeat the flag to cycle through several across episodes "
+                             "(default: pick up --target_color)")
+    parser.add_argument("--episodes", type=int, default=0,
+                        help="Run this many episodes, resetting the scene after each success, timeout or rejected "
+                             "plan, then exit (needs --auto; 0 = interactive session)")
+    parser.add_argument("--no_keyboard", action="store_true",
+                        help="Do not listen to the keyboard. The listener hears keys typed in every window, so use "
+                             "this for unattended runs")
+    parser.add_argument("--perturb", type=float, default=0.0,
+                        help="Chance per decision cycle of a probe: inject one fault, log that decision, restore the "
+                             "scene and continue (src/evaluation/perturbations.py)")
+    parser.add_argument("--perturb_max", type=int, default=3, help="Max probes per episode")
+    parser.add_argument("--perturb_per_step", type=int, default=1,
+                        help="Max probes per plan step per episode (training data can use more than 1)")
+    # Long headless collection (Laya training data)
+    parser.add_argument("--headless", action="store_true",
+                        help="No viewer window and no keyboard listener; cameras still render offscreen")
+    parser.add_argument("--random_instructions", action="store_true",
+                        help="Sample a new pick or pick-and-place instruction for every episode, over all objects "
+                             "and relations, reproducibly from --seed (overrides --instruction)")
+    parser.add_argument("--place_fraction", type=float, default=0.6,
+                        help="Share of pick-and-place tasks among random instructions")
+    parser.add_argument("--snapshots", choices=["png", "jpg", "none"], default="png",
+                        help="Camera snapshot per query: png (~500 KB), jpg (~70 KB) or none")
+    parser.add_argument("--max_errors", type=int, default=10,
+                        help="Unattended runs retry failed VLM queries with a growing pause; stop after this many "
+                             "in a row")
+    parser.add_argument("--perturb_faults", type=str, default="",
+                        help=f"Comma-separated subset of faults (default all: {', '.join(FAULTS)})")
     args = parser.parse_args()
+    if args.episodes and not args.auto:
+        parser.error("--episodes needs --auto")
+    if args.headless:
+        if not (args.auto and args.episodes):
+            parser.error("--headless needs --auto and --episodes (there is no window or keyboard to drive it)")
+        args.no_keyboard = True
+    perturb_faults = [f.strip() for f in args.perturb_faults.split(",") if f.strip()] or None
+    unknown = [f for f in (perturb_faults or []) if f not in FAULTS]
+    if unknown:
+        parser.error(f"unknown fault(s) {unknown}; choose from {list(FAULTS)}")
+
+    # Redirected output on Windows is cp1252, and the banner's emoji would crash an unattended run
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="replace")
 
     # Per-run output folder: terminal log + dual-camera snapshots
     run_folder = time.strftime("%Y%m%d_%H%M%S") + (f"_{args.run_name}" if args.run_name else "")
@@ -255,7 +310,7 @@ def main():
     print(f"[Run] Saving this run's outputs to: {run_dir}")
 
     # 1. Environment & Teleop
-    env = create_environment(args.env, args.seed)
+    env = create_environment(args.env, args.seed, headless=args.headless)
     site_id = env.sim.model.site_name2id("gripper0_right_grip_site")
     gripper_joint_idx = 5
     if hasattr(env, "robots") and len(env.robots) > 0:
@@ -264,7 +319,7 @@ def main():
             gripper_joint_idx = robot._ref_gripper_joint_pos_indexes["right"][0]
         elif hasattr(robot, "gripper_joints") and "right" in robot.gripper_joints and len(robot.gripper_joints["right"]) > 0:
             gripper_joint_idx = env.sim.model.get_joint_qpos_addr(robot.gripper_joints["right"][0])
-    device = SO101InteractiveKeyboard(speed=1.0)
+    device = SO101InteractiveKeyboard(speed=1.0, listen=not args.no_keyboard)
     obs = env.reset()
     device.sync_qpos(env.sim.data.qpos[env.robots[0].joint_indexes], gripper_closed=False)
 
@@ -278,6 +333,10 @@ def main():
         colab_url=args.colab_url,
     )
     controller = SO101PrimitiveController(env, visual_grounding=visual_grounding)
+    # The idle loop holds the arm through the keyboard driver, which clips its targets to its own joint limits.
+    # Those were narrower than the controller's (elbow -0.5 vs -1.5 rad), so far reaches sagged ~45 mm while
+    # the VLM was thinking (log.md Ch. 54). Use the controller's limits.
+    device.joint_limits = list(controller.bounds)
     print(f"[Controller] Initialized SO101PrimitiveController with perception mode: '{args.perception.upper()}'")
 
     # 3. VLM Planner & Decision Clients
@@ -311,6 +370,11 @@ def main():
         "perception": args.perception,
         "auto": args.auto,
         "max_cycles": args.max_cycles,
+        "episodes_requested": args.episodes,
+        "instructions": "random" if args.random_instructions else args.instruction,
+        "headless": args.headless,
+        "perturb": {"rate": args.perturb, "max_per_episode": args.perturb_max,
+                    "faults": perturb_faults or list(FAULTS)} if args.perturb > 0 else None,
         "vlm": {"backend": args.backend, "model": planner.model_id if planner else None},
         "decision": {
             "backend": args.decision_backend,
@@ -324,7 +388,8 @@ def main():
         "snapshots_dir": os.path.relpath(run_dir, REPO_ROOT),
     })
 
-    print_session_banner()
+    if not args.headless:
+        print_session_banner()
 
     # ------------------------------------------------------------------
     # Session state
@@ -334,7 +399,16 @@ def main():
     def color_of(name: str) -> str:
         return OBJECT_CATALOG[name]["color"]
 
-    instruction = format_instruction(args.target_color)
+    instructions = args.instruction or [format_instruction(args.target_color)]
+    instruction_rng = random.Random(f"instructions-{args.seed}")   # same task sequence for the same --seed
+
+    def instruction_for(k: int) -> str:
+        """Instruction for episode k: sampled (--random_instructions) or cycled from --instruction."""
+        if args.random_instructions:
+            return random_instruction(instruction_rng, available_objects, args.place_fraction)
+        return instructions[k % len(instructions)]
+
+    instruction = instruction_for(0)
     plan: Optional[TaskPlan] = None
     pointer = 0                                   # index of the next plan step to execute
     object_poses: Dict[str, Tuple[float, float, float]] = {}   # name -> (x, y, yaw) from overhead camera
@@ -344,12 +418,74 @@ def main():
     active_job: Optional[Tuple[str, Any]] = None  # ("plan" | "decide", future)
     query_counter = 0
     scene_index = 0                               # resets since start; with --seed, (seed, scene_index) names a layout
+    # Probes (--perturb) and unattended episodes (--episodes)
+    probe_rng = random.Random(f"perturb-{args.seed}")   # string seeds are reproducible across runs
+    probe_snapshot: Optional[SimSnapshot] = None
+    probed_steps: Dict[Tuple[Any, int], List[str]] = {}  # (episode id, pointer) -> faults already probed there
+    step_failures: Tuple[int, int] = (-1, 0)      # (step index, times run in a row) for the stuck check
+    episodes_done = 0
+    pending_reset = False
+    stop_requested = False
+    consecutive_errors = 0
+
+    def save_snapshot(img_side, img_top, query_id: int, kind: str) -> Optional[str]:
+        """Dual-camera snapshot in the run folder per --snapshots (png, jpg or none)."""
+        if args.snapshots == "none":
+            return None
+        return save_dual_camera_snapshot(img_side, img_top, query_id, plans_dir=run_dir, kind=kind,
+                                         fmt=args.snapshots)
 
     def sync_keyboard():
-        device.sync_qpos(
-            env.sim.data.qpos[env.robots[0].joint_indexes],
-            gripper_closed=(controller.get_gripper_qpos() < CONFIG.GRIPPER_OPEN_THRESHOLD),
-        )
+        # Hold the controller's last gripper command (0 = hold) instead of re-deriving open/closed from the
+        # servo angle: otherwise the idle loop reopens the pre-shaped jaw while the VLM thinks (log.md Ch. 53).
+        device.sync_qpos(env.sim.data.qpos[env.robots[0].joint_indexes], gripper_cmd=controller.last_gripper_cmd)
+
+    def reset_scene(outcome: str = "reset"):
+        """New scene: the next seeded layout, no plan, no cached grounding."""
+        nonlocal obs, scene_index, plan, pointer, pending_action, object_poses, step_failures
+        results.end_episode(outcome)
+        scene_index += 1
+        step_failures = (-1, 0)
+        obs = env.reset()
+        device.reset_state()
+        plan, pointer, pending_action = None, 0, None
+        object_poses = {}
+        controller.forget_target()
+        controller.last_gripper_cmd = controller.GRIPPER_OPEN
+        sync_keyboard()
+
+    def finish_episode():
+        """Unattended mode: count a finished episode, then queue a scene reset or the end of the session."""
+        nonlocal episodes_done, pending_reset, stop_requested
+        if not args.episodes:
+            return
+        episodes_done += 1
+        if episodes_done >= args.episodes:
+            stop_requested = True
+        else:
+            pending_reset = True
+
+    def start_probe(skip: List[str]) -> Optional[Dict[str, Any]]:
+        """Saves the scene and injects one fault not in `skip`; the next decision is logged but never executed."""
+        nonlocal probe_snapshot
+        snap = SimSnapshot(env, controller)
+        ctx = ProbeContext(env, controller, plan, pointer, object_poses, color_of, probe_rng, site_id, available_objects)
+        fault = inject_fault(ctx, [f for f in (perturb_faults or FAULTS) if f not in skip])
+        if fault is None:
+            snap.restore(env, controller)
+            return None
+        probe_snapshot = snap
+        sync_keyboard()
+        print(f"\n[Probe] Injected '{fault['fault']}' at {fault['step']} (aims for: {fault['target_class']}). "
+              "This decision is logged, not executed, then the scene is restored.")
+        return fault
+
+    def end_probe():
+        nonlocal probe_snapshot
+        probe_snapshot.restore(env, controller)
+        probe_snapshot = None
+        sync_keyboard()
+        print("[Probe] Scene restored, continuing the episode.\n")
 
     def capture_views() -> Tuple[Image.Image, Image.Image]:
         side = env.sim.render(camera_name="sideview", height=512, width=512)[::-1, :, :]
@@ -379,18 +515,20 @@ def main():
         """
         Simulator truth for the results log ONLY (grounding error, offline labelling).
         Never passed to the VLM, Laya, the guard or the controller.
+        Includes jaw/table contacts so evaluation/label_decisions.py can tell a clamp from a touch.
         """
-        objects = {}
-        for name in available_objects:
-            for body in (f"{name}_main", "cube_main"):
-                try:
-                    bid = env.sim.model.body_name2id(body)
-                except Exception:
-                    continue
-                objects[name] = [round(float(v), 4) for v in env.sim.data.body_xpos[bid]]
-                break
-        eef = env.sim.data.site_xpos[site_id]
-        return {"eef_xyz": [round(float(v), 4) for v in eef], "objects": objects}
+        return read_sim_truth(env.sim, site_id, available_objects, controller.get_gripper_qpos())
+
+    results.final_truth_fn = sim_ground_truth   # end state of every episode, for evaluation/task_check.py
+
+    def plan_record(p: TaskPlan) -> Dict[str, Any]:
+        """Parsed skills and expanded steps, enough to rebuild the plan offline for labelling."""
+        return {
+            "skills": [dataclasses.asdict(sk) for sk in p.skills],
+            "steps": [{"key": st.key, "kind": st.kind, "obj": st.obj, "reference": st.reference,
+                       "relation": st.relation, "place_xy": st.place_xy, "final_skill": st.final_skill}
+                      for st in p.steps],
+        }
 
     def action_label(act: Optional[Tuple[str, int]]) -> Optional[str]:
         if act is None:
@@ -446,7 +584,7 @@ def main():
             ground_truth=truth,
         )
         img_side, img_top = capture_views()
-        save_dual_camera_snapshot(img_side, img_top, query_counter, plans_dir=run_dir, kind="plan")
+        save_snapshot(img_side, img_top, query_counter, "plan")
         present = [o for o in available_objects if o in object_poses]
         q_id, inst = query_counter, instruction
 
@@ -466,13 +604,24 @@ def main():
         if active_job is not None:
             print("\n[Planner] A query is already running in background! Please wait for it to finish.")
             return
-        if args.max_cycles and results.episode_count("decision") >= args.max_cycles:
+        # Probe decisions are off the nominal path, so they do not count toward --max_cycles
+        nominal_cycles = results.episode_count("decision") - results.episode_count("probe")
+        if args.max_cycles and nominal_cycles >= args.max_cycles:
             print(f"\n[Results] Episode reached --max_cycles={args.max_cycles} decisions without finishing.")
             results.end_episode("timeout", max_cycles=args.max_cycles)
+            finish_episode()
             return
         if not results.in_episode:  # continuing an existing plan after success/timeout: count it as a new attempt
             results.start_episode(instruction, seed=args.seed, scene_index=scene_index, resumed_plan=True)
         query_counter += 1
+        perturbation = None
+        # At most --perturb_per_step probes per plan step per episode, each with a different fault
+        used = probed_steps.setdefault((results.episode_id, pointer), [])
+        if (args.perturb > 0 and results.episode_count("probe") < args.perturb_max
+                and len(used) < args.perturb_per_step and probe_rng.random() < args.perturb):
+            perturbation = start_probe(used)   # fault applied before the views and telemetry are captured
+            if perturbation:
+                used.append(perturbation["fault"])
         criteria, actions = build_decision_options(plan, pointer)
         window = [i for kind, i in actions.values() if kind == "step"]
         telemetry = telemetry_for(window)
@@ -480,7 +629,7 @@ def main():
         focus = OBJECT_CATALOG[focus_step.obj]["display"]
         reference = OBJECT_CATALOG[focus_step.reference]["display"] if focus_step.reference else None
         img_side, img_top = capture_views()
-        dual_path = save_dual_camera_snapshot(img_side, img_top, query_counter, plans_dir=run_dir, kind="decision")
+        dual_path = save_snapshot(img_side, img_top, query_counter, "probe" if perturbation else "decision")
         err_txt = ", ".join(f"{d}: {e:.1f}mm" for d, e in telemetry["planar_errors"].items())
         print(f"\n[Decision #{query_counter}] Expected step: {focus_step.key} | EEF Z={telemetry['eef_z']:.3f}m, "
               f"Gripper={telemetry['gripper_qpos']:.2f} | {err_txt} | Saved: {dual_path}")
@@ -491,15 +640,22 @@ def main():
             "pointer": pointer,
             "expected_step": focus_step.key,
             "options": list(criteria),
+            "criteria": criteria,   # option texts, so any Laya checkpoint can be replayed on this exact input
             "telemetry": telemetry,
             "ground_truth": sim_ground_truth(),
             "snapshot": os.path.relpath(dual_path, REPO_ROOT) if dual_path else None,
+            "perturbation": perturbation,   # probe: logged, never executed (src/evaluation/perturbations.py)
         }
 
         def _job():
             t0 = time.time()
             perception = planner.perceive(img_side, img_top, inst, focus, reference)
             ctx["perception_latency_s"] = round(time.time() - t0, 3)
+            if perception.get("visual_state"):
+                # The exact text System 1 reads, logged even when Laya is off (--decision_backend none)
+                ctx["state_record"] = build_state_record(
+                    perception.get("visual_state", {}), perception.get("reasoning", {}), telemetry
+                )
             decision = None
             if perception.get("visual_state") and laya_client and laya_client.is_healthy():
                 decision = laya_client.decide_action_primitive(
@@ -510,8 +666,8 @@ def main():
         active_job = ("decide", executor.submit(_job))
 
     def execute_action(act: Tuple[str, int]) -> bool:
-        """Executes a verified action. Returns True if the task is complete."""
-        nonlocal pointer, plan, auto_trigger_pending
+        """Executes a verified action. Returns True if the episode is over (task complete, or stuck when unattended)."""
+        nonlocal pointer, plan, auto_trigger_pending, step_failures
         kind, idx = act
         if kind == "replan":
             print("\n[Execution] REPLAN requested: discarding current plan.")
@@ -542,6 +698,11 @@ def main():
                     success=bool(res.get("success")), duration_s=round(time.time() - t0, 2), result=res,
                     ground_truth=sim_ground_truth())
         sync_keyboard()
+        if st.kind == "APPROACH" and res.get("target_xy"):
+            # APPROACH may have located the object again (after RECOVER its pose was dropped). Keep the fresh
+            # pose so the guard and Laya's planar errors use it instead of a missing or stale one.
+            object_poses[st.obj] = (float(res["target_xy"][0]), float(res["target_xy"][1]),
+                                    float(np.radians(res.get("target_yaw_deg", 0.0))))
         if res.get("success"):
             pointer = idx + 1
             if st.kind == "RELEASE" and res.get("placed_xy"):
@@ -552,29 +713,44 @@ def main():
                 print(f"  [TASK COMPLETE] '{plan.instruction}' ({plan.summary()})")
                 print("=" * 65 + "\n")
                 results.end_episode("success")
+                finish_episode()
                 return True
         else:
             pointer = idx
+        # Unattended: the same step run 3 times in a row is stuck, whether it fails (object bounced out of reach)
+        # or succeeds while the guard keeps sending the arm back (object knocked off the table). End the episode
+        # instead of spending Colab time and logging the same state over and over.
+        step_failures = (idx, step_failures[1] + 1 if step_failures[0] == idx else 1)
+        if args.episodes and step_failures[1] >= 3:
+            print(f"\n[Episodes] {st.key} ran 3 times in a row without progress; ending the episode.")
+            results.end_episode("abandoned", reason=f"{st.key} ran 3 times in a row")
+            finish_episode()
+            step_failures = (-1, 0)
+            return True
         return False
 
     try:
         while True:
             start_time = time.time()
 
+            # 0. Unattended episodes: next scene and instruction, or done
+            if stop_requested and active_job is None:
+                print(f"\n[Episodes] Finished {episodes_done} of {args.episodes} episode(s); closing the session.")
+                break
+            if pending_reset and active_job is None:
+                pending_reset = False
+                reset_scene()
+                instruction = instruction_for(episodes_done)
+                print(f"\n[Episodes] Episode {episodes_done + 1}/{args.episodes}: '{instruction}' "
+                      f"(seed {args.seed}, scene {scene_index})")
+                auto_trigger_pending = True
+                continue
+
             # 1. Action polling & reset
             action = device.get_action()
             if action is None:
                 print("\n[Simulator] Manual reset triggered...")
-                results.end_episode("reset")
-                scene_index += 1
-                obs = env.reset()
-                device.reset_state()
-                plan, pointer, pending_action = None, 0, None
-                object_poses = {}
-                controller.cached_target_xy = None
-                controller.cached_waypoints = []
-                controller.vision.clear_cache()
-                sync_keyboard()
+                reset_scene()
                 continue
 
             # 2. Target switching: sets a default pick-and-lift instruction (multi-object only)
@@ -592,6 +768,11 @@ def main():
                 try:
                     if job_kind == "plan":
                         data, elapsed, q_id, inst = fut.result()
+                        if not data:
+                            # No answer at all (server or tunnel down; the client returns nothing rather than
+                            # raising). Count it toward --max_errors instead of spending a scene on it.
+                            raise RuntimeError("task planning returned no output (is the VLM server up?)")
+                        consecutive_errors = 0
                         try:
                             skills = parse_skills(data, [o for o in available_objects if o in object_poses])
                             plan = expand_plan(inst, skills, object_xy())
@@ -600,7 +781,8 @@ def main():
                             print_task_plan(plan, str(data.get("reasoning", "")))
                             results.log("plan", query=q_id, instruction=inst, valid=True,
                                         latency_s=round(elapsed, 3), skills=data.get("steps"),
-                                        steps=[st.key for st in plan.steps], warnings=list(plan.warnings))
+                                        steps=[st.key for st in plan.steps], warnings=list(plan.warnings),
+                                        plan=plan_record(plan))
                             auto_trigger_pending = bool(args.auto)
                         except PlanError as e:
                             print(f"\n[Task Planning #{q_id}] Plan rejected: {e}")
@@ -610,9 +792,13 @@ def main():
                                         latency_s=round(elapsed, 3), error=str(e),
                                         skills=data.get("steps"), raw=data.get("_raw"))
                             auto_trigger_pending = False
+                            if args.episodes:   # unattended: count it and move on to the next scene
+                                results.end_episode("abandoned", reason="plan rejected")
+                                finish_episode()
                     else:
                         perception, decision, actions, elapsed, ctx = fut.result()
                         q_id = ctx["query"]
+                        probe = ctx.get("perturbation")
                         laya_rec = None
                         if decision is not None:
                             laya_rec = {k: decision.get(k) for k in
@@ -629,10 +815,44 @@ def main():
                             laya=laya_rec,
                         )
                         decision_log.pop("perception_latency_s", None)
+                        if perception and perception.get("visual_state"):
+                            consecutive_errors = 0
                         if not perception or not perception.get("visual_state"):
-                            print(f"\n[Planner Warning] Query #{q_id} returned no usable visual_state. Pausing auto-execution.")
+                            # Unattended runs retry; interactive runs pause. A dead server or tunnel lands here
+                            # too (the client returns nothing on an HTTP error), so failures count toward
+                            # --max_errors with the same growing pause, instead of burning scenes as timeouts.
+                            retry = bool(args.episodes) or bool(probe and args.auto)
+                            consecutive_errors += 1
+                            print(f"\n[Planner Warning] Query #{q_id} returned no usable visual_state. "
+                                  + ("Retrying." if retry else "Pausing auto-execution."))
                             results.log("decision", **decision_log, source=None, chosen=None, final=None)
-                            auto_trigger_pending = False
+                            if probe:
+                                end_probe()
+                            auto_trigger_pending = retry
+                            if args.episodes and consecutive_errors >= args.max_errors:
+                                print(f"[Episodes] {consecutive_errors} failed queries in a row (is the VLM server "
+                                      "up?). Stopping.")
+                                auto_trigger_pending = False
+                                stop_requested = True
+                            elif retry and consecutive_errors > 1:
+                                pause = min(60, 5 * consecutive_errors)
+                                print(f"[Episodes] Failed query {consecutive_errors}/{args.max_errors} in a row; "
+                                      f"retrying in {pause} s.")
+                                time.sleep(pause)
+                        elif probe:
+                            # Record what the system would have done on the faulted scene, then undo the fault
+                            print_plan_banner(perception, decision, elapsed, q_id)
+                            chosen = ProgressionGuard.choose(perception.get("visual_state"), decision, actions, pointer)
+                            verified = ProgressionGuard.verify_step(
+                                plan, chosen, env.sim.data.site_xpos[site_id].copy(), controller.get_gripper_qpos(),
+                                object_xy(), controller.get_gripper_load(),
+                            )
+                            results.log("decision", **decision_log,
+                                        source=ProgressionGuard.decision_source(decision, actions),
+                                        chosen=action_label(chosen), final=action_label(verified),
+                                        guard_override=(chosen != verified))
+                            end_probe()
+                            auto_trigger_pending = bool(args.auto)
                         else:
                             print_plan_banner(perception, decision, elapsed, q_id)
                             chosen = ProgressionGuard.choose(perception.get("visual_state"), decision, actions, pointer)
@@ -660,7 +880,22 @@ def main():
                 except Exception as e:
                     print(f"\n[Planner Error] Query failed: {e}")
                     results.log("error", job=job_kind, error=f"{type(e).__name__}: {e}")
-                    auto_trigger_pending = False
+                    if probe_snapshot is not None:
+                        end_probe()   # never leave a fault in the scene
+                    consecutive_errors += 1
+                    if args.episodes and consecutive_errors < args.max_errors:
+                        # Long unattended runs ride out a tunnel or server hiccup instead of stopping
+                        pause = min(60, 5 * consecutive_errors)
+                        print(f"[Episodes] Failed query {consecutive_errors}/{args.max_errors} in a row; "
+                              f"retrying in {pause} s.")
+                        time.sleep(pause)
+                        auto_trigger_pending = True
+                    else:
+                        auto_trigger_pending = False
+                        if args.episodes:
+                            print(f"[Episodes] {consecutive_errors} failed queries in a row (is the VLM server up?). "
+                                  "Stopping.")
+                            stop_requested = True
 
             # 4. Manual execution trigger ('X' / Enter / Numpad +)
             if device.check_execute_trigger():
@@ -695,10 +930,17 @@ def main():
                     mujoco.mjv_applyPerturbPose(env.sim.model._model, env.sim.data._data, v.perturb, 0)
                     mujoco.mjv_applyPerturbForce(env.sim.model._model, env.sim.data._data, v.perturb)
 
-            # Re-sample keyboard action to guarantee freshest synchronized angles
-            action = device.get_action()
-            obs, reward, done, info = env.step(action)
-            env.render()
+            # Unattended runs freeze the physics while a VLM query is pending. Stepping through the ~10 s wait
+            # with the jaws commanded shut let a clamped cube creep and squeeze out (4 of 6 benchmark failures),
+            # made the decision apply to a later state than the one the VLM saw and the sim truth logged, and
+            # tied the physics to VLM latency, so runs with and without Laya were not paired (log.md Ch. 57).
+            # Interactive sessions keep stepping so the keyboard and mouse still move the scene.
+            if not (args.episodes and active_job is not None):
+                # Re-sample keyboard action to guarantee freshest synchronized angles
+                action = device.get_action()
+                obs, reward, done, info = env.step(action)
+            if not args.headless:
+                env.render()
 
             # Maintain 20 FPS
             elapsed = time.time() - start_time

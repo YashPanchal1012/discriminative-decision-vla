@@ -20,7 +20,7 @@ import os
 import platform
 import subprocess
 import time
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Dict, Optional
 
 import numpy as np
 
@@ -98,6 +98,8 @@ class RunLogger:
         }
         self._episode: Optional[Dict[str, Any]] = None
         self._episode_counter = 0
+        # Set by the planner to a sim-truth reader; episode_end then logs the final state as "final_truth"
+        self.final_truth_fn: Optional[Callable[[], Dict[str, Any]]] = None
         self._write_meta()
         self._events = open(self.events_path, "a", encoding="utf-8")
         print(f"[Results] Logging structured results to: {run_dir}")
@@ -121,12 +123,18 @@ class RunLogger:
         if self._episode is not None:
             counts = self._episode["counts"]
             counts[event] = counts.get(event, 0) + 1
+            if fields.get("perturbation"):   # probe decisions (--perturb) are counted apart from nominal ones
+                counts["probe"] = counts.get("probe", 0) + 1
         return rec
 
     # ------------------------------------------------------------------
     @property
     def in_episode(self) -> bool:
         return self._episode is not None
+
+    @property
+    def episode_id(self) -> Optional[int]:
+        return self._episode["id"] if self._episode else None
 
     def episode_count(self, event: str) -> int:
         """How many `event` records the current episode has (0 outside an episode)."""
@@ -147,6 +155,11 @@ class RunLogger:
             raise ValueError(f"unknown episode outcome {outcome!r} (expected one of {OUTCOMES})")
         ep = self._episode
         counts = {k: v for k, v in ep["counts"].items() if k != "episode_start"}
+        if self.final_truth_fn is not None and "final_truth" not in fields:
+            try:   # end state for scoring (evaluation/task_check.py); never fail an episode end over it
+                fields["final_truth"] = self.final_truth_fn()
+            except Exception as e:
+                fields["final_truth_error"] = repr(e)
         self.log("episode_end", instruction=ep["instruction"], outcome=outcome,
                  duration_s=round(time.time() - ep["t0"], 2), counts=counts, **fields)
         self._episode = None

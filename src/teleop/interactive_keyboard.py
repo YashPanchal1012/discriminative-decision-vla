@@ -23,7 +23,7 @@ from pynput.keyboard import Key, Listener
 class SO101InteractiveKeyboard:
     """Teleoperation keyboard listener with Planner trigger keys."""
 
-    def __init__(self, speed: float = 1.0):
+    def __init__(self, speed: float = 1.0, listen: bool = True):
         self.speed = speed
         self._pressed_keys: Set = set()
         self._reset_requested = False
@@ -31,7 +31,7 @@ class SO101InteractiveKeyboard:
         self._custom_prompt_requested = False
         self._execute_requested = False
         self.pending_target: Optional[str] = None
-        self.gripper_closed = False
+        self.gripper_cmd = 1.0   # +1 open, -1 close, 0 hold (keeps a pre-shaped jaw where the controller left it)
         self.target_qpos = np.array([0.80, -0.30, 0.80, -0.30, 0.0], dtype=float)
         self.joint_limits = [
             (-1.9199, 1.9199),  # J0: Shoulder Pan
@@ -41,14 +41,25 @@ class SO101InteractiveKeyboard:
             (-2.7, 2.8),        # J4: Wrist Roll
         ]
 
-        self.listener = Listener(on_press=self._on_press, on_release=self._on_release)
-        self.listener.start()
+        # The pynput listener is global: it hears keys typed in any window. Unattended runs pass
+        # listen=False so typing elsewhere cannot reset the scene or open the prompt.
+        self.listener = None
+        if listen:
+            self.listener = Listener(on_press=self._on_press, on_release=self._on_release)
+            self.listener.start()
 
-    def sync_qpos(self, qpos: np.ndarray, gripper_closed: Optional[bool] = None):
-        """Synchronizes internal target joint positions with actual physical robot pose."""
+    @property
+    def gripper_closed(self) -> bool:
+        return self.gripper_cmd < 0
+
+    def sync_qpos(self, qpos: np.ndarray, gripper_closed: Optional[bool] = None,
+                  gripper_cmd: Optional[float] = None):
+        """Synchronizes target joints with the robot pose, and the gripper with the controller's last command."""
         self.target_qpos = np.array(qpos[:5], dtype=float).copy()
-        if gripper_closed is not None:
-            self.gripper_closed = gripper_closed
+        if gripper_cmd is not None:
+            self.gripper_cmd = float(gripper_cmd)
+        elif gripper_closed is not None:
+            self.gripper_cmd = -1.0 if gripper_closed else 1.0
 
     @staticmethod
     def _normalize_key(key):
@@ -105,7 +116,7 @@ class SO101InteractiveKeyboard:
         elif norm_key in ("x", "num_add") or key == Key.enter:
             self._execute_requested = True
         elif norm_key in ("num_0", "g") or key == Key.space:
-            self.gripper_closed = not self.gripper_closed
+            self.gripper_cmd = 1.0 if self.gripper_closed else -1.0
         elif norm_key == "1":
             self.pending_target = "red"
         elif norm_key == "2":
@@ -205,10 +216,10 @@ class SO101InteractiveKeyboard:
                 np.clip(self.target_qpos[i], self.joint_limits[i][0], self.joint_limits[i][1])
             )
 
-        # SO-101 gripper: -1.0 is closed, 1.0 is open
-        gripper_action = -1.0 if self.gripper_closed else 1.0
-        return np.array([*self.target_qpos, gripper_action])
+        # SO-101 gripper: -1.0 closes, 1.0 opens, 0.0 holds the current jaw angle
+        return np.array([*self.target_qpos, self.gripper_cmd])
 
     def stop(self):
         """Stops the keyboard listener thread."""
-        self.listener.stop()
+        if self.listener is not None:
+            self.listener.stop()

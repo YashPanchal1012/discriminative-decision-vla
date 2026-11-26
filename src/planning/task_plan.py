@@ -82,6 +82,17 @@ def display(obj: str) -> str:
     return OBJECT_CATALOG[obj]["display"]
 
 
+def random_instruction(rng, objects: List[str], place_fraction: float = 0.6) -> str:
+    """A pick or pick-and-place instruction over `objects` with varied wording, for training episodes."""
+    obj = rng.choice(objects)
+    others = [o for o in objects if o != obj]
+    if others and rng.random() < place_fraction:
+        ref, rel = rng.choice(others), rng.choice(list(RELATION_PHRASES))
+        template = rng.choice(["Put the {o} {r} the {f}", "Place the {o} {r} the {f}", "Move the {o} {r} the {f}"])
+        return template.format(o=display(obj), r=RELATION_PHRASES[rel], f=display(ref))
+    return rng.choice(["Pick up the {o}", "Lift the {o}", "Grab the {o} and lift it"]).format(o=display(obj))
+
+
 def normalize_relation(rel: Any) -> str:
     r = str(rel or "").strip().lower().replace(" ", "_").replace("-", "_")
     r = _RELATION_SYNONYMS.get(r, r)

@@ -20,6 +20,7 @@ from .task_plan import (
     expand_plan,
     build_decision_options,
     build_task_planning_prompt,
+    random_instruction,
 )
 
 __all__ = [
@@ -43,4 +44,5 @@ __all__ = [
     "expand_plan",
     "build_decision_options",
     "build_task_planning_prompt",
+    "random_instruction",
 ]
