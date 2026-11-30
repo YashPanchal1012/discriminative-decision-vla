@@ -1,307 +1,236 @@
-# Discriminative Decision Layer for Efficient Vision-Language-Action Control of 6-DOF Robot Arms
+# Discriminative Decision Layer for VLA Control of the SO-101 Arm
 
-**CSCI 5551: Intelligent Robotic Systems — University of Minnesota (Fall 2026)**  
-**Authors:** Yashwardhan Panchal & Shubham Panchal  
+CSCI 5551 Intelligent Robotic Systems, University of Minnesota, Fall 2026.
+Yashwardhan Panchal and Shubham Panchal.
 
----
+Vision-language-action models such as RT-2 and OpenVLA write robot actions one token at a time, so every decision is slow. This project tests a split design instead. A vision-language model handles the parts that need language and vision, and Laya, a small ModernBERT classifier from Convai Innovations, makes the frequent decisions by scoring a set of options in a single pass. The robot is an SO-101 arm simulated in robosuite and MuJoCo.
 
-## 📌 Project Overview
-
-Vision-Language-Action (VLA) models such as OpenVLA and Octo typically use autoregressive transformers to predict low-level continuous actions token-by-token. While flexible, this approach incurs substantial computational latency (5–10 Hz inference bottleneck), rendering real-time closed-loop robotic manipulation fragile and compute-heavy.
-
-This project investigates a **hierarchical architecture** that decouples semantic reasoning from high-frequency physical execution:
-**Pipeline:** `Instruction + dual camera images → Qwen VLM on Colab (task plan, then per-step perception) → Laya (decision) → Skill controller (arm)`
-
-1. **System 2 — VLM Planning & Perception**: A Qwen VLM served from a Google Colab GPU (`colab/vlm_server.py`, model set by `VLM_MODEL_ID`) first turns the instruction into a short skill plan, e.g. *"move the red cube close to the blue cube"* → `PICK(red_cube) → PLACE(red_cube near blue_cube)`. During execution it reports *what it sees* about the current step's object (gripper open / clamped / closed, arm position relative to the object, whether it is held) but does **not** choose the action. Gemini is available as an alternative backend.
-2. **System 1 — Laya Discriminative Decision**: Each cycle, Laya (ModernBERT) reads the VLM perception plus measured telemetry (EEF height, gripper servo angle, planar errors to the relevant targets) and chooses among options generated from the plan: redo the previous step, the current step, the next step, `RECOVER`, or `REPLAN`. Because the options are generated per task, the same model works for any task. If Laya is unavailable or below the confidence threshold, a conservative rule decides instead (recover on visible failure, otherwise follow the plan). *Zero-shot Laya is currently unreliable on these fine-grained states (see `log.md` Challenge 44); fine-tuning is the planned next step.*
-3. **Progression Guard + Skill Controller**: Telemetry preconditions per step prevent stage skipping, then the step runs on an IK-based joint-trajectory controller. Skills: `PICK` (approach → descend → grasp → lift) and `PLACE` (transport → lower → release, with visual verification). Placement relations: `near`, `left_of`, `right_of`, `in_front_of`, `behind`, from the robot's point of view (its left is +Y; "in front of" is closer to the robot). Decisions happen once per step (every few seconds); the controller runs the arm at 20 Hz.
-4. **Simulation Platform**: A **Robosuite** environment (`Lift` task) featuring an **SO-101 (SO-ARM100)** 6-DOF robotic manipulator simulated via **MuJoCo**.
-
----
-
-## 🗂️ Repository Structure
+## How it works
 
 ```
-discriminative-decision-vla/
-├── .gitignore                          # Clean repository filter rules
-├── README.md                           # Project documentation & setup guide
-├── robosuite/                          # Editable source of Robosuite with SO-101 support
-├── data/
-│   └── runs/<timestamp>/               # One folder per live planner run (gitignored)
-│       ├── session.txt                 # Terminal output of the run
-│       └── NNN_{plan,decision}_dual.png # Stitched Side + Birdview snapshot per query
-├── results/                            # Structured experiment results (committed)
-│   ├── runs/<timestamp>/               # run.json (models, config, git) + events.jsonl per run
-│   ├── eval/decisions.jsonl            # Labelled decision eval set from src/evaluation/label_decisions.py
-│   └── summary.{csv,tex}               # Model-comparison tables from src/evaluation/summarize.py
-└── src/
-    ├── config.py                       # Centralized physical thresholds, tolerances, and gains
-    ├── so101_interactive_planner.py    # Real-time Robosuite session + VLM planning + Laya decision
-    ├── test_so101.py                   # Standalone 5-DOF joint teleoperation script
-    ├── data/
-    │   └── test_scenes/                # Standardized 6-scene benchmark dataset
-    │       ├── scenes_metadata.json    # Ground-truth labels & robot telemetry
-    │       ├── scene_*_dual.png        # Stitched Side + Birdview snapshots
-    │       ├── scene_*.png             # Orthogonal Side profile snapshots
-    │       └── scene_*_top.png         # Overhead Birdview snapshots
-    ├── controllers/
-    │   └── primitive_controller.py     # 6 Action primitives + overhead visual grounding
-    ├── environments/
-    │   ├── multi_object_lift.py        # 5-object tabletop scene
-    │   ├── objects.py                  # Pen and soda can mesh objects, spaced placement sampler
-    │   └── assets/                     # Pen and soda can MJCF, meshes, and label texture
-    ├── teleop/
-    │   └── interactive_keyboard.py     # Conflict-free Numpad teleoperation driver
-    ├── evaluation/
-    │   ├── results_logger.py           # Per-run structured log (run.json + events.jsonl)
-    │   ├── summarize.py                # Aggregates runs into CSV / LaTeX / Markdown tables
-    │   ├── sim_truth.py                # Poses and jaw/table contacts, logged for labelling only
-    │   ├── oracle.py                   # Labels a decision from simulator truth
-    │   ├── task_check.py               # Did the episode really do the task? Scored from simulator truth
-    │   ├── perturbations.py            # Probe faults with exact save and restore (--perturb)
-    │   ├── label_decisions.py          # Logged decisions -> labelled Laya eval JSONL
-    │   ├── test_oracle.py              # Regression tests on recorded sim snapshots
-    │   └── test_task_check.py          # Tests for the episode success check
-    └── planning/
-        ├── vlm_planner_engine.py       # System 2 VLM perception (Colab / Gemini)
-        ├── progression_guard.py        # Physical sanity verification & arbitration
-        ├── task_plan.py                # Skill plans, placement geometry, per-task Laya options
-        ├── state_record.py             # Perception + telemetry record for System 1
-        ├── laya_decision_client.py     # ModernBERT System 1 discriminative client
-        ├── colab_vlm_client.py         # Client for the Colab-hosted Qwen VLM server
-        ├── evaluate_vlm_planner.py     # Quantitative benchmark evaluation harness
-        ├── json_parser.py              # Multi-stage resilient JSON extractor
-        └── planner_utils.py            # Instruction formatting & snapshot capture
+instruction + side and overhead camera views
+        |
+        v
+VLM: Qwen3.5-9B on a Colab GPU      plans the task once, e.g. PICK(red_cube) then PLACE(red_cube, left_of, blue_cube)
+        |                           finds each object in the overhead view: a box, then a SAM 2 mask
+        |                           describes the scene on every decision cycle
+        v
+Laya on the laptop                  picks the next step from five options written from the plan:
+        |                           redo the previous step, the current step, the next step, RECOVER, REPLAN
+        v
+telemetry guard                     checks the choice against gripper height, jaw angle and servo load
+        |
+        v
+SO-101 controller                   runs the step with inverse kinematics and smooth joint trajectories at 20 Hz
 ```
 
----
+A pick expands to APPROACH, DESCEND, GRASP and LIFT. A place expands to TRANSPORT, LOWER and RELEASE. Every plan ends with DONE. We call this setup step mode, or setup A. Direction mode, setups C and D below, gives the decision layer more of the work: the VLM plans and finds the objects once, and the decider picks one small move at a time. Only camera images and robot telemetry drive the arm. Simulator object positions are logged for scoring and labelling, and never reach the pipeline.
 
-## ⚙️ Hardware & System Requirements
+`log.md` records every problem we hit along the way, what caused it, and what fixed it.
 
-- **Operating System:** Windows 10/11 or Linux (Ubuntu 20.04/22.04)
-- **GPU:** NVIDIA GPU with $\ge$ 8 GB VRAM (Tested on **NVIDIA GeForce RTX 3070 Laptop GPU 8GB**; consumes **~5.95 GB VRAM** in 4-bit NF4 mode)
-- **RAM:** $\ge$ 16 GB system memory
-- **Python:** 3.10 (recommended via Miniconda / Anaconda)
+## Repository layout
 
----
+```
+ddvla/                    the Python package
+  config.py               every physical threshold and gain, with the log.md chapter that measured it
+  catalog.py              the five objects: names, colors, sizes, grasp heights
+  sim/                    robosuite scene, SO-101 model and meshes, spaced object placement
+  perception/             overhead camera geometry and object grounding, by color or by VLM
+  vlm/                    the VLM: server client, every prompt, an offline mock
+  planning/               skills, steps and placement geometry
+  decision/               Laya client and fine-tuning, step and direction options, rule fallback and guard
+  control/                inverse kinematics, trajectories and the skill steps
+  runtime/                the live loops for step and direction mode, command line, keyboard, console
+  evaluation/             results log, simulator truth, labels and training rows, success check, tables
+colab/                    the VLM server and two ways to start it on Colab
+tests/                    pytest suite, about 10 seconds
+results/                  logged runs and the labelled decision set, committed
+figures/                  report figures
+log.md                    engineering log
+```
 
-## 🚀 Installation & Environment Setup
+Each folder in `ddvla/` does one job and can be used on its own. For example, `ddvla.sim.make_env()` builds the scene, `ddvla.control.controller.SO101Controller` moves the arm, and `ddvla.decision.laya.LayaClient` answers one decision. `ddvla/runtime/session.py` wires them into the live loop.
 
-### 1. Clone the Repository
+## Setup
+
+Tested on Windows 11 with Python 3.10, robosuite 1.5.2, MuJoCo 3.9.0, NumPy 1.26.4, PyTorch 2.6 with CUDA 12.4, and laya 0.4.34.
+
 ```bash
 git clone https://github.com/YashPanchal1012/discriminative-decision-vla.git
 cd discriminative-decision-vla
-```
-
-### 2. Create and Activate Conda Environment
-```bash
 conda create -n vla python=3.10 -y
 conda activate vla
-```
-
-### 3. Install PyTorch with CUDA Support
-```bash
-# For CUDA 12.4:
 pip install torch torchvision --index-url https://download.pytorch.org/whl/cu124
+pip install -e ".[laya,dev]"
+python -m pytest
 ```
 
-### 4. Install MuJoCo and Editable Robosuite
+robosuite comes from PyPI. The SO-101 arm and gripper are registered from `ddvla/sim/so101.py`, so the repo no longer carries its own copy of robosuite. If your environment still has the old copy from `pip install -e ./robosuite`, run `pip install robosuite==1.5.2` once to replace it.
+
+The jaws collide through two flat pads on the finger faces in `ddvla/sim/assets/so101/gripper.xml`, not through their meshes. MuJoCo collides a mesh as its convex hull, and the hulls pinched cubes by their top edge until they slipped out, as log.md Challenge 60 explains. Keep the pads if you change the gripper meshes.
+
+Copy `.env.example` to `.env`. It holds the VLM server URL, which changes every time the server starts.
+
+## Starting the VLM server
+
+The VLM runs on a Colab Pro GPU, so the laptop never loads it. There are two ways to start it.
+
+From the terminal, with google-colab-cli installed:
+
 ```bash
-pip install "mujoco>=3.3.0,<3.10"
-pip install -e ./robosuite
+python colab/launch_vlm.py              # L4 by default; add --gpu A100 when one is free
+python colab/launch_vlm.py --stop       # always stop the session afterwards
 ```
 
-### 5. Install VLM & Vision Dependencies
+Keep that terminal open. It sends a heartbeat every four minutes, which stops Colab from reclaiming an idle VM, as log.md Challenge 55 explains.
+
+From the browser: open `colab/vlm_server.ipynb` in Colab, choose an L4 runtime, run all cells, and keep the tab open.
+
+Either way, the server prints a `trycloudflare.com` URL. Put it in `.env` as `VLM_URL=...`. The first start downloads about 20 GB of weights.
+
+The server runs Qwen3.5-9B with SAM 2 for object masks, with Qwen's thinking mode turned off so answers come back as plain JSON. It also installs `flash-linear-attention`, which runs Qwen3.5's linear-attention layers on fast kernels, and checks them with one short generation at start-up. If the server stops with "Warm-up generation failed", start it again with `python colab/launch_vlm.py --no-fast-kernels`, or untick `FAST_KERNELS` in the notebook. That path is slower but always works.
+
+On a machine with its own GPU you can also run `python colab/vlm_server.py` and use `http://127.0.0.1:8000`. The 9B model needs about 20 GB of GPU memory, so on a smaller card set `VLM_MODEL_ID=Qwen/Qwen3.5-2B` for testing. If Qwen3.5 turns out too slow on Colab, `VLM_MODEL_ID=Qwen/Qwen3-VL-8B-Instruct` switches back to the model every earlier run used.
+
+## Running a session
+
 ```bash
-pip install transformers>=4.48.0 accelerate bitsandbytes qwen-vl-utils pynput pillow scipy
+python -m ddvla.run                          # interactive: P plans, P again decides, X runs the step
+python -m ddvla.run --auto                   # plans, decides and executes on its own
+python -m ddvla.run --auto --decider rules   # the rule fallback decides every cycle, no Laya
+python -m ddvla.run --vlm mock --auto --episodes 3 --seed 0 --headless --instruction "Pick up the red cube"
 ```
 
----
+The last command runs offline with no Colab session. The mock VLM reads the plan from the instruction text and always reports a normal scene, and color grounding finds the cubes, so it is good for testing code changes but says nothing about model quality.
 
-## ☁️ Colab VLM Server Setup
+| Key | Action |
+|---|---|
+| Numpad 5 or P | Plan the task, then run one decision cycle per press |
+| Numpad +, X or Enter | Run the proposed step |
+| T | Type a new instruction in the terminal; other keys are ignored while you type |
+| 1 to 5 | Pick-and-lift instruction for the red, green or blue cube, the pen or the can |
+| Numpad . or Q | Reset the scene |
+| Numpad 4/6, 8/2, 7/1, 9/3, -/* | Move joints 1 to 5 |
+| Numpad 0 | Toggle the gripper |
 
-The VLM runs remotely on a Google Colab GPU, so no local model weights are needed.
+The most used options are below. `python -m ddvla.run --help` lists the rest.
+
+| Option | Meaning |
+|---|---|
+| `--instruction "..."` | Task instruction; repeat the flag to cycle through several across episodes |
+| `--episodes N` | Run N episodes unattended, then exit; needs `--auto` |
+| `--seed S` | Placement seed, so the k-th scene is the same in every run and setups can be compared on paired scenes |
+| `--max_cycles N` | End an episode as a timeout after N decision cycles |
+| `--headless` | No viewer window; cameras still render offscreen |
+| `--perception hsv` | Color grounding instead of VLM grounding; works for the cubes only |
+| `--laya_checkpoint DIR` | Use a fine-tuned Laya checkpoint instead of the published zero-shot model |
+| `--tags a,b` | Labels stored with the run, used to filter and group results |
+
+Unattended runs freeze the physics while a VLM query is pending, so the decision acts on the scene the VLM saw and VLM latency cannot change the outcome. log.md Challenge 57 has the details.
+
+### Trying your own tasks
+
+Start a session with the viewer, click the terminal, press T and type a task.
 
 ```bash
-python colab/launch_vlm.py          # Provision session, start server, print tunnel URL
-python colab/launch_vlm.py --status # Check session status and GPU memory
-python colab/launch_vlm.py --stop   # Stop the session to save compute units
+python -m ddvla.run --mode direction --laya_checkpoint checkpoints/laya-moves --vlm mock --perception hsv --seed 7   # setup C
+python -m ddvla.run --mode direction --decider rules --vlm mock --perception hsv --seed 7                            # setup D
+python -m ddvla.run --decider rules --vlm mock --perception hsv --seed 7                                             # setup A
 ```
 
-Set the printed URL as `COLAB_VLM_URL` in `.env` (or pass `--colab_url`). To change the served model, set `VLM_MODEL_ID` on the Colab side (default `Qwen/Qwen3-VL-8B-Instruct`).
+Offline, the mock VLM reads the task from the words themselves. Name the objects as "red cube", "green cube" or "blue cube", and the relation as "to the left of", "to the right of", "in front of", "behind" or "next to". Left and right are the robot's, "in front of" is closer to the robot base and "behind" is farther from it. One object and no relation is a pick, such as "Lift the blue cube". Two objects and a relation is a pick and place, such as "Put the green cube behind the red cube". With the Colab VLM, any wording works, and the pen and the can can be found too.
 
-Laya runs locally: `pip install laya`.
+Without `--auto`, P proposes the next step or move and X runs it, so you can read each decision before it happens. With `--auto` the session runs until the task is done, then waits for the next T. Q loads the next scene, and the same `--seed` gives the same scenes in the same order. To disturb a task, double-click an object in the viewer and Ctrl+drag it. A "[Plan Warning] ... clamped" line means the spot was out of reach and was pulled back inside, sometimes onto the other cube, so choose another relation or press Q.
 
----
+## Direction mode: setups C and D
 
-## 🕹️ Module 1: Standalone Joint Teleoperation
-
-Verify the SO-101 robot arm physics and joint control in an interactive MuJoCo 3D viewer:
+In step mode the VLM looks at the scene before every step. Direction mode moves that work to the decision layer. The VLM plans the task and finds the objects once, and then the decider picks one small move at a time from telemetry and that cached scene, so no decision waits for the VLM.
 
 ```bash
-cd src
-python test_so101.py
+python -m ddvla.run --auto --mode direction --laya_checkpoint checkpoints/laya-moves   # setup C: Laya picks each move
+python -m ddvla.run --auto --mode direction --decider rules                            # setup D: a rule picks each move
 ```
 
-### Conflict-Free Numpad Teleoperation Controls
-> [!TIP]
-> **Use the Numpad controls!** MuJoCo's built-in GLFW viewer hardcodes single-letter keyboard shortcuts (`W` toggles wireframe, `A` toggles visual vectors, `Spacebar` pauses physics). Using the **Numpad** keys completely avoids key collisions, allowing you to teleoperate smoothly even while clicking and interacting directly inside the 3D window.
+There are nine moves: forward, back, left, right, up, down, close, open and done. Forward is away from the robot base and left is the robot's left. A move goes until the gripper lines up with the current target on that axis, or reaches the travel or grasp height, and at most 6 cm with open jaws or 12 cm while carrying. The current target is the object during a pick and the placement spot during a place. A move that heads away from the target still goes 1 cm, so a wrong choice costs a detour instead of a crash.
 
-| Joint / Actuator | Numpad Key | Standard Fallback (Terminal focused) | Description |
-| :--- | :---: | :---: | :--- |
-| **Joint 1 (Shoulder Pan)** | `Numpad 4` / `Numpad 6` | `Left` / `Right` Arrow | Swings base left / right |
-| **Joint 2 (Shoulder Lift)** | `Numpad 8` / `Numpad 2` | `Up` / `Down` Arrow | Lifts arm up / lowers down |
-| **Joint 3 (Elbow Flex)** | `Numpad 7` / `Numpad 1` | `A` / `D` | Bends elbow up / extends down |
-| **Joint 4 (Wrist Flex)** | `Numpad 9` / `Numpad 3` | `W` / `S` | Wrist pitch up / pitch down |
-| **Joint 5 (Wrist Roll)** | `Numpad -` / `Numpad +` | `E` / `R` (or `/` and `*`) | Wrist roll counter-clockwise / clockwise |
-| **Gripper Toggle** | `Numpad 0` | `Spacebar` or `G` | Toggle jaws between Open and Closed |
-| **Reset Environment** | `Numpad .` | `Q` | Reset robot arm and cube to initial state |
+Setup D's rule lines up over the object at hover height, goes down with open jaws, closes and lifts, then lines up over the spot at carry height, goes down and opens. Setup C gives Laya the same facts as a short text record and the nine options, both written in `ddvla/decision/direction.py`. Both setups read exactly the same inputs, so setup D is the reference Laya tries to match, and every setup C decision also logs what the rule would have chosen.
 
-### 3D MuJoCo Mouse Navigation
-- **Left-Click + Drag:** Rotate 3D camera around the scene.
-- **Right-Click + Drag:** Pan and translate the camera.
-- **Scroll Wheel:** Zoom in and out.
-- **Ctrl + C in terminal:** Exit the simulation cleanly.
+The VLM is used again only at three checkpoints, each of which parks the arm and grounds one object: after a release, to check the placement; after a grasp that closed on nothing; and after an object slips out of the jaws.
 
----
-
-## 🧠 Module 2: Live Interactive Robosuite + VLM Planner Session
-
-Run a live Robosuite session with the full pipeline (Colab VLM → Laya → arm):
+Zero-shot Laya chose the right move on 35 of 180 held-out rows, mostly by answering MOVE_FORWARD, so setup C needs a fine-tuned checkpoint. The rule and the record are plain functions, so training rows need neither the simulator nor the VLM:
 
 ```bash
-python src/so101_interactive_planner.py --backend colab --colab_url <URL> --perception vlm --auto
+python -m ddvla.evaluation.synth_moves --n 3000 --out results/train/moves_synth.jsonl                 # about 2 seconds
+python -m ddvla.evaluation.synth_moves --n 900 --seed 1 --out results/train/moves_synth_test.jsonl    # held out
+python -m ddvla.decision.finetune --data results/train/moves_synth.jsonl --eval results/train/moves_synth_test.jsonl \
+    --out checkpoints/laya-moves-1 --epochs 1 --micro_batch 1 --grad_accum 16
+python -m ddvla.decision.finetune --base checkpoints/laya-moves-1 --data results/train/moves_synth.jsonl \
+    --eval results/train/moves_synth_test.jsonl --out checkpoints/laya-moves --epochs 1 --micro_batch 1 --grad_accum 16
 ```
 
-Each run saves its terminal output (`session.txt`) and every dual-camera snapshot into its own folder, `data/runs/<YYYYMMDD_HHMMSS>/`.
+These settings fit the 8 GB laptop GPU. Micro-batch 1 keeps a full fine-tune of Laya's 395M parameters at about 7.9 GB, and each pass over 3,000 rows takes about 50 minutes. One pass from the published model is not reliable: two runs on similar rows reached 96% and 89%, and the weaker one got only half of the MOVE_UP rows right. The second command continues from the first with `--base`. Larger micro-batches spill into system memory and stall, and `--freeze_encoder`, which trains only the decision head, was no better than guessing after 300 steps. On a 16 GB or larger GPU, leave out `--micro_batch` and `--grad_accum` and train for more epochs.
 
-*(Available backends: `--backend colab` (default), `--backend gemini`, or `--backend none` for manual physics testing.)*
+The checkpoint in `checkpoints/laya-moves` came from two such passes: the first on rows from before the release-height change in log.md Challenge 60, the second continuing from it on the current rows. It chose the rule's move on 97.6% of the 900 held-out rows and on 506 of 521 states logged in real setup D runs, at about 50 ms per decision on the laptop GPU. `--base` is also how to adapt a checkpoint when the states it reads change. Checkpoints are not in git, so each machine trains its own or copies `checkpoints/laya-moves` from a teammate.
 
-### CLI Options & Features
-- `--backend`: VLM perception provider (`colab`, `gemini`, `none`)
-- `--decision_backend`: System 1 decision model (`laya`, or `none` to use the rule fallback only)
-- `--perception`: Visual grounding mode (`hsv`, `vlm`, `hybrid`)
-- `--env`: Tabletop layout (`single` for 1 cube, `multi` for 5 objects)
-- `--auto`: Closed-loop autonomous execution of winner primitives
-- `--run_name`: Label appended to the run folder name (e.g. `--run_name pen_trial3` → `data/runs/20261124_193944_pen_trial3/`)
-- `--no_log`: Skip `session.txt` (snapshots are still saved to the run folder)
-- `--seed`: Scene placement seed (`--env multi`). The k-th reset in a session gives the same layout in every run, so models can be compared on paired scenes
-- `--max_cycles`: End an episode as `timeout` after this many perception/decision cycles (0 = no limit)
-- `--tags`, `--notes`: Labels and a free-text note stored with the run's results, for filtering and grouping
-- `--instruction`: Task instruction; repeat the flag to cycle through several instructions across episodes
-- `--episodes`: Run this many episodes unattended (needs `--auto`), resetting to the next seeded layout after each success, timeout, rejected plan or step that runs three times in a row without progress, then exit
-- `--no_keyboard`: Do not listen to the keyboard. The listener hears keys typed in every window, so use this for unattended runs
-- `--perturb`, `--perturb_max`, `--perturb_faults`: Probe decisions for the eval set, see below
+To test a checkpoint on real states, label a direction-mode run and score the checkpoint on it:
 
-### Tracking Results Across Models
-Every session also writes a structured log to `results/runs/<run>/` (same folder name as `data/runs/<run>/`). Unlike `data/`, this folder is meant to be committed:
-- `run.json`: VLM model (as reported by the Colab server's `/health`), decision model, CLI args, git commit and dirty flag, scene seed, the full `CONFIG`, GPU.
-- `events.jsonl`: one line per `episode_start`, `grounding` (perceived vs. true object poses), `plan`, `decision` (perception, Laya probabilities and latency, who decided: Laya, rule fallback, or guard override), `execution`, `error`, `episode_end`.
-
-An episode starts with the first plan for an instruction and ends as `success` (DONE step), `timeout`, `reset`, `abandoned` (new target or instruction) or `interrupted` (session closed). `episode_end` also stores the final simulator state. Simulator ground truth is logged for scoring only and is never passed to the pipeline.
-
-The summary only counts a success that the simulator confirms (`src/evaluation/task_check.py`): for a pick, the object is in the gripper at least 25 mm up; for a place, it is released, still upright, and on the requested side of the reference. A reported success that fails this check shows up in the "False success" column, and `--per-episode` prints the check for every episode.
-
-Unattended runs (`--episodes`) freeze the physics while a VLM query is pending, so the decision applies to the state the VLM saw and VLM latency does not change the outcome.
-
-To compare runs, e.g. the same 16 seeded scenes per model:
 ```bash
-python src/so101_interactive_planner.py --backend colab --colab_url <url> --auto --seed 0 --max_cycles 25 --tags vlm-compare
-python src/evaluation/summarize.py --tag vlm-compare                          # group by VLM x decision model
-python src/evaluation/summarize.py --group-by vlm,decision,perception
-python src/evaluation/summarize.py --tag bench --per-episode                 # reported outcome vs. sim check per episode
-```
-This prints a Markdown table and writes `results/summary.csv` (all metrics) and `results/summary.tex` (booktabs table for the report, needs `\usepackage{booktabs}`). Success rates include 95% Wilson intervals because trial counts are small.
-
-### Labelled Decision Eval Set
-Every logged decision can be labelled from simulator truth, so Laya can be scored without hand-labelling:
-```bash
-python src/evaluation/label_decisions.py --tag eval-live   # writes results/eval/decisions.jsonl
-python -m pytest src/evaluation/test_oracle.py             # labeller regression tests
-```
-The labeller rebuilds the plan from the true object positions and works out which step actually matches the scene from jaw contacts, the servo angle and object heights. It then maps that step onto the options Laya was shown: redo the previous step, the current step, the next step, RECOVER or REPLAN. Each row uses Laya's `{state, questions, expected, tags}` format with the exact state record from the run, so the same file scores zero-shot Laya, a fine-tuned checkpoint and the rule fallback. States close to a threshold are tagged `ambiguous`. The script also prints the class balance and how often the VLM's perception fields matched the truth.
-
-Nominal runs mostly produce "continue with the current step" decisions, so `--perturb` adds probe decisions for the rarer cases. Before a decision, with the given chance, the planner saves the whole simulator state, injects one fault, logs one perception and decision cycle on the faulted scene, and restores the saved state exactly. The probed decision is never executed, so episodes, success rates and same-seed comparisons are unaffected. The faults are a step done but not recorded, jaws reopened after GRASP, arm raised after DESCEND, jaws closed empty, object dropped in transport, object moved 6 to 10 cm, and the reference knocked off the table, which aim for the next step, redo, RECOVER and REPLAN. The label still comes from simulator truth, not from the fault. A full collection run looks like this, on seeds that are never used for training data:
-```bash
-python src/so101_interactive_planner.py --backend colab --colab_url <url> --perception vlm --auto \
-    --episodes 30 --max_cycles 25 --seed 200 --no_keyboard --perturb 0.3 --perturb_max 3 --tags eval-live \
-    --instruction "Put the red cube to the right of the blue cube" --instruction "Pick up the soda can"
-python src/evaluation/label_decisions.py --tag eval-live
+python -m ddvla.evaluation.label_moves --tag my-run --out results/eval/moves.jsonl
+python -m ddvla.evaluation.score_laya results/eval/moves.jsonl --checkpoint checkpoints/laya-moves
 ```
 
-### Collecting Laya Training Data
-Training rows come from the same pipeline and labeller as the eval set, on separate seeds, with a new random task each episode and much denser probes. The simulator runs headless on the laptop, so there is no window to steal focus and no keyboard listener, and only the VLM runs on Colab:
+`label_moves` gives each decision two labels: the rule applied to what the decider saw, and the rule applied to simulator truth. Rows where the two differ are tagged perception-limited, because no decider reading the perceived state could have known better. `--explore 0.3` makes a run execute a random move now and then, which visits off-nominal states and gives more varied rows. Each row keeps the option texts its run logged, so after changing the options in `direction.py`, add `--current-options` to score a newer checkpoint on older runs.
+
+On the 8 GB laptop GPU, run at most two setup C sessions at once. Five at once crashed the NVIDIA driver and Windows with it, as log.md Challenge 60 notes.
+
+Compare the setups on the same seeds with `python -m ddvla.evaluation.summarize --tag my-tag --group-by setup`. The table reports simulator-checked success, decisions, VLM calls and time per episode, how often Laya's choice was accepted and matched the rule, and Laya's latency.
+
+## Results and evaluation
+
+Every session writes two folders with the same name:
+
+- `results/runs/<run>/`, committed: `run.json` with the models, arguments, git commit and full config, and `events.jsonl` with one line per episode start, grounding, plan, decision, execution, error and episode end.
+- `data/runs/<run>/`, local only: the terminal log and a stitched side and overhead snapshot for every query.
+
 ```bash
-python colab/launch_vlm.py --gpu A100          # or G4 / L4 when A100s are unavailable
-python src/so101_interactive_planner.py --backend colab --colab_url <url> --perception vlm --decision_backend none \
-    --headless --auto --episodes 500 --random_instructions --seed 1000 --max_cycles 25 \
-    --perturb 1.0 --perturb_max 12 --perturb_per_step 2 --snapshots jpg --tags train
-python src/evaluation/label_decisions.py --tag train --exclude-ambiguous \
+python -m ddvla.evaluation.summarize --tag my-tag                  # comparison table with 95% Wilson intervals
+python -m ddvla.evaluation.summarize --group-by vlm,decision,mode  # group runs by setup
+python -m ddvla.evaluation.summarize --tag my-tag --per-episode    # reported outcome next to the simulator check
+python -m ddvla.evaluation.label_decisions --tag my-tag            # labelled decision set for scoring Laya
+```
+
+The summary writes `results/summary.csv` and a booktabs table in `results/summary.tex` for the report. A success only counts when the simulator confirms the task was done: a picked object is in the gripper at least 25 mm up, and a placed object is released, upright, and on the requested side of the reference. `ddvla/evaluation/task_check.py` runs this check. Reported successes that fail this check show up as false successes.
+
+`label_decisions` labels every logged decision from simulator truth, using the jaw contacts, the servo angle and the object heights, and writes rows in Laya's `{state, questions, expected}` format. The same file scores zero-shot Laya, a fine-tuned checkpoint and the rule fallback. Normal runs give mostly "continue with the current step" decisions, so `--perturb 0.3` adds probe decisions for the rarer cases: it saves the whole simulator state, injects one fault such as a dropped object or jaws closed on nothing, logs one decision, and restores the state exactly. Probe decisions are never executed, so they do not change episodes or success rates.
+
+A training-data collection run for Laya looks like this. Use seeds of 1000 and up for training and lower seeds for evaluation, and pass `--disjoint-from` so no scene appears in both sets.
+
+```bash
+python -m ddvla.run --auto --headless --decider rules --episodes 500 --random_instructions --seed 1000 \
+    --max_cycles 25 --perturb 1.0 --perturb_max 12 --perturb_per_step 2 --snapshots jpg --tags train
+python -m ddvla.evaluation.label_decisions --tag train --exclude-ambiguous \
     --disjoint-from results/eval/decisions.jsonl --out results/train/decisions.jsonl
-python colab/launch_vlm.py --stop
-```
-- `--decision_backend none`: Laya is not needed to collect its own training data. The rule fallback and the guard drive the arm, and the labels come from simulator truth.
-- `--random_instructions`: a pick or pick-and-place task over all objects and relations, the same sequence for the same seed.
-- `--perturb 1.0 --perturb_per_step 2`: up to two probes at every step, each with a different fault, so the rare decisions are well represented.
-- `--snapshots jpg` keeps a 500-episode run to a few hundred MB instead of several GB.
-- Failed VLM queries are retried with a growing pause, up to `--max_errors` in a row, so a short tunnel drop does not end the run. Each event is written to disk as it happens, so stopping the run at any point keeps everything collected so far.
-- Use seeds of 1000 and up for training and lower seeds for evaluation, and pass `--disjoint-from` so no layout appears in both.
-- On an L4, an episode with these settings takes 2.6 to 3.8 minutes and gives about 15 labelled rows, about half of them probes. Each decision takes about 11 s, nearly all of it VLM perception, so 500 episodes take about 25 to 30 hours.
-- Keep the laptop awake while plugged in. A second collector with another `--seed` and `--run_name` uses the GPU better, since each collector spends part of every cycle simulating.
-
-### Key Capabilities
-- **Continuous 20 FPS Physics:** The simulation runs uninterrupted in an infinite horizon session (`horizon=10_000_000`).
-- **Non-Blocking Asynchronous VLM Worker:** When querying the model, inference runs in a background thread (`ThreadPoolExecutor`). The 3D viewer maintains a responsive 20 FPS frame rate without freezing or stuttering.
-- **Plan-Driven Execution:**
-  - Press **`Numpad 5`** (or **`P`**): With no plan yet, locates all objects, captures both views and asks the VLM for a skill plan. With a plan, runs one perception → Laya → guard cycle and proposes the next step (executed automatically with `--auto`, or with **`X`** / Enter). Snapshots are saved to the run folder as `NNN_plan_dual.png` / `NNN_decision_dual.png`, numbered by query.
-  - Press **`T`**: Type a new task instruction (e.g. *"Put the green cube to the left of the red cube"*); the current plan is discarded and the VLM replans.
-  - Keys **`1`–`5`** set a default pick-and-lift instruction for that object; reset (**`Q`** / Numpad .) also clears the plan and all cached object positions.
-
----
-
-## 📊 Module 3: Benchmark Suite & Multi-Camera Evaluation
-
-We established a standardized benchmark dataset capturing 6 distinct manipulation stages of the SO-101 pick-and-lift task:
-1. `scene_0_initial` $\rightarrow$ Target Intent: `APPROACH_PRE_GRASP`
-2. `scene_1_approach` $\rightarrow$ Target Intent: `DESCEND_TO_OBJECT`
-3. `scene_2_descend` $\rightarrow$ Target Intent: `GRASP_OBJECT`
-4. `scene_3_grasp` $\rightarrow$ Target Intent: `LIFT_OBJECT`
-5. `scene_4_lifted` $\rightarrow$ Target Intent: `HOLD_STABLE`
-6. `scene_5_failure_miss` $\rightarrow$ Target Intent: `RECOVERY_REOPEN`
-
-### Orthogonal Dual-Camera Perception
-- **Camera 1 (`sideview`):** Captures vertical elevation $Z$ relative to the table surface ($Z \approx 0.80\text{m}$) and lifting altitude.
-- **Camera 2 (`birdview`):** Captures planar $X-Y$ horizontal alignment, ensuring the open jaws properly straddle the red cube before descent.
-
-### Run Quantitative Evaluation
-Evaluate the VLM on all benchmark scenes:
-
-```bash
-cd src/planning
-python evaluate_vlm_planner.py --backend local_qwen --views dual
 ```
 
-### Benchmark Results
-- **Overall Sub-Goal Accuracy:** **83.3% (5 / 6 exact matches)**
-- **Reasoning Fidelity:** 100% compliant with structured Chain-of-Thought (CoT) JSON schema.
-- **Failure Recovery Detection:** Accurately recognizes empty grasp failures (`RECOVERY_REOPEN`) when the cube remains on the table.
+On an L4 with Qwen3-VL-8B, one such episode took 2.6 to 3.8 minutes and gave about 15 labelled rows, as measured in log.md Challenge 54. Qwen3.5-9B has not been timed yet.
 
----
+## Tests
 
-## 🗓️ Project Roadmap & Milestones
+`python -m pytest` runs the whole suite in about 10 seconds. It covers plan validation and placement geometry, the telemetry guard, the decision labeller on 20 recorded simulator snapshots, the episode success check, and a check that the scene builds with the SO-101 on stock robosuite.
 
-- [x] **Milestone 1:** Robosuite integration of the SO-101 6-DOF arm; conflict-free Numpad teleoperation.
-- [x] **Milestone 2:** High-level semantic planning with local 4-bit `Qwen3-VL-8B-Instruct`; multi-camera perception pipeline; benchmark suite achieving 83.3% accuracy.
-- [ ] **Milestone 3:** Low-level discriminative decision model (Laya) integration; sub-goal to action primitive mapping; end-to-end autonomous closed-loop evaluation.
+## Adding a new setup
 
----
+Direction mode is the worked example of adding a setup:
 
-## Object Assets
+1. The decision logic lives in its own module, `ddvla/decision/direction.py`, as pure functions that are easy to test.
+2. The loop, `ddvla/runtime/direction_session.py`, subclasses the step-mode `Session` and replaces only the decision cycle and the execution, so planning, grounding, logging and episode handling stay shared.
+3. The run metadata records `"mode"` and `"setup"`, so `summarize --group-by setup` puts every setup in one table.
 
-The pen uses the YCB Object and Model Set scan of the large marker, `040_large_marker`, licensed under CC BY 4.0 by the YCB Benchmarks project. I recentered and lightly smoothed the mesh and kept its original texture. Its collision shape is a hexagonal prism instead of the round scan, so it does not roll out of the jaws. The soda can uses the can mesh and label from robosuite's PickPlace task, under robosuite's MIT license. I scaled it down to 34 mm by 76 mm so it fits the SO-101 jaws.
+## Object assets
 
----
+The pen uses the YCB Object and Model Set scan of the large marker, `040_large_marker`, licensed under CC BY 4.0 by the YCB Benchmarks project. I recentered and lightly smoothed the mesh and kept its original texture. Its collision shape is a hexagonal prism instead of the round scan, so it does not roll out of the jaws. The soda can uses the can mesh and label from robosuite's PickPlace task, under robosuite's MIT license. I scaled it down to 34 mm by 76 mm so it fits the SO-101 jaws. The SO-101 model comes from TheRobotStudio and Hugging Face LeRobot; the original URDF and MJCF are in `ddvla/sim/assets/so101/reference/`.
 
-## 👥 Contributors
-- **Yashwardhan Panchal** (`panch068@umn.edu`)
-- **Shubham Panchal** (`panch062@umn.edu`)
+## Contributors
+
+- Yashwardhan Panchal, panch068@umn.edu
+- Shubham Panchal, panch062@umn.edu

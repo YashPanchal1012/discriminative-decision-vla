@@ -9,26 +9,24 @@ rm -f /content/vlm_endpoint.txt /content/server.log
 if [ -f /content/vlm_env.sh ]; then
     source /content/vlm_env.sh
 fi
-VLM_MODEL_ID="${VLM_MODEL_ID:-Qwen/Qwen3-VL-8B-Instruct}"
+VLM_MODEL_ID="${VLM_MODEL_ID:-Qwen/Qwen3.5-9B}"
 export VLM_MODEL_ID
 echo "[run_server] Model: $VLM_MODEL_ID"
 
 # Ensure cloudflared is present
 which cloudflared || (curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb -o /tmp/cf.deb && dpkg -i /tmp/cf.deb)
 
-# Ensure dependencies are current. Colab's preinstalled packages (google-adk, opentelemetry) often
-# trigger resolver conflict messages that do not affect the server, so do not abort on them.
-# Molmo 2's remote code is pinned to transformers 4.57.1 (model card), which also has SAM 2 and Qwen3-VL.
-case "${VLM_MODEL_ID,,}" in
-    *molmo*)
-        pip install -q fastapi uvicorn transformers==4.57.1 accelerate pydantic python-multipart einops molmo_utils \
-            || echo "[run_server] pip reported a problem; continuing."
-        ;;
-    *)
-        pip install -q -U fastapi uvicorn qwen-vl-utils transformers accelerate pydantic python-multipart \
-            || echo "[run_server] pip reported a problem; continuing."
-        ;;
-esac
+# Ensure dependencies are current (Qwen3.5 needs a recent transformers). Colab's preinstalled packages
+# (google-adk, opentelemetry) often trigger resolver conflict messages that do not affect the server.
+pip install -q -U fastapi uvicorn qwen-vl-utils transformers accelerate pydantic python-multipart \
+    || echo "[run_server] pip reported a problem; continuing."
+
+# Fast kernels for Qwen3.5's linear-attention layers. Without them the server still works, much more slowly.
+# launch_vlm.py --no-fast-kernels sets VLM_FAST_KERNELS=0 when they misbehave.
+if [ "${VLM_FAST_KERNELS:-1}" != "0" ]; then
+    pip install -q flash-linear-attention \
+        || echo "[run_server] flash-linear-attention did not install; the server uses the PyTorch path."
+fi
 
 # Launch VLM server in its own session, fully detached from ssh (stdin included),
 # so the ssh call returns as soon as this script exits.

@@ -1,19 +1,15 @@
 """
 colab/launch_vlm.py
 
-One-command orchestrator for provisioning, setting up, and launching the
-Qwen VLM server (colab/vlm_server.py) on Google Colab Pro via google-colab-cli.
+One command to start the VLM server (colab/vlm_server.py) on a Google Colab Pro GPU through google-colab-cli.
 
-Usage:
-  python colab/launch_vlm.py          # Starts session, installs packages, runs server & prints tunnel URL
-  python colab/launch_vlm.py --gpu A100  # Same on an A100 (faster VLM for long data collection)
-  python colab/launch_vlm.py --model nvidia/Cosmos-Reason2-8B   # Another VLM (restarts the server in place
-                                                                # when the session is already up)
-  python colab/launch_vlm.py --keepalive # Re-attach the keep-alive loop if its terminal was closed
-  python colab/launch_vlm.py --status # Checks session status and GPU VRAM
-  python colab/launch_vlm.py --stop   # Terminates the session to halt compute unit consumption
+  python colab/launch_vlm.py              # start a session, install packages, run the server, print the URL
+  python colab/launch_vlm.py --gpu A100   # same on an A100 (faster for long collection runs)
+  python colab/launch_vlm.py --keepalive  # re-attach the keep-alive loop if its terminal was closed
+  python colab/launch_vlm.py --status     # session status and GPU memory
+  python colab/launch_vlm.py --stop       # end the session so it stops using compute units
 
-Gated models (nvidia/Cosmos-Reason2-*) need HF_TOKEN, read from the environment or the repo's .env.
+HF_TOKEN, if set in the environment or the repo's .env, is passed to the VM for faster Hugging Face downloads.
 """
 
 import sys
@@ -38,14 +34,7 @@ REMOTE_RUN_SCRIPT = "/content/run_server.sh"
 REMOTE_ENV_FILE = "/content/vlm_env.sh"   # sourced by run_server.sh: VLM_MODEL_ID and HF_TOKEN
 REPO_ENV_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".env")
 
-DEFAULT_MODEL = "Qwen/Qwen3-VL-8B-Instruct"
-# Candidates for the backbone comparison (src/evaluation/replay_vlm.py); any HF id also works
-KNOWN_MODELS = [
-    "Qwen/Qwen3-VL-8B-Instruct",
-    "Qwen/Qwen2.5-VL-7B-Instruct",
-    "nvidia/Cosmos-Reason2-8B",
-    "allenai/Molmo2-4B",
-]
+DEFAULT_MODEL = "Qwen/Qwen3.5-9B"
 
 # Colab reclaims a runtime once its Jupyter kernel has been idle for roughly 15-40 minutes. The server
 # runs as a plain process started over ssh, and neither ssh nor tunnel traffic counts as kernel activity.
@@ -140,7 +129,7 @@ def keepalive_loop():
     """Keeps the Colab kernel busy until the server dies, the session ends, or Ctrl+C."""
     print("\n" + "-" * 65)
     print("  Keep-alive running: KEEP THIS TERMINAL OPEN (and the laptop awake) while you use the server.")
-    print("  Run the planner or the replay in a second terminal. Ctrl+C stops the keep-alive only;")
+    print("  Run the simulation in a second terminal. Ctrl+C stops the keep-alive only;")
     print("  the session keeps running until `python colab/launch_vlm.py --stop`.")
     print("-" * 65)
     failures = 0
@@ -184,16 +173,15 @@ def read_hf_token() -> str:
     return ""
 
 
-def upload_env(model: str):
-    """Writes VLM_MODEL_ID (and HF_TOKEN when set) to the VM through a local temp file that is deleted
-    right after upload, so the token never appears on a command line or in the repo."""
+def upload_env(model: str, fast_kernels: bool = True):
+    """Writes VLM_MODEL_ID, VLM_FAST_KERNELS and HF_TOKEN (when set) to the VM through a local temp file that
+    is deleted right after upload, so the token never appears on a command line or in the repo."""
     token = read_hf_token()
-    if not token and "cosmos" in model.lower():
-        print("  [Warning] No HF_TOKEN found (environment or .env); the gated Cosmos download will fail.")
     fd, path = tempfile.mkstemp(suffix=".sh")
     try:
         with os.fdopen(fd, "w", newline="\n") as f:
             f.write(f"export VLM_MODEL_ID='{model}'\n")
+            f.write(f"export VLM_FAST_KERNELS='{1 if fast_kernels else 0}'\n")
             if token:
                 f.write(f"export HF_TOKEN='{token}'\n")
         run_cmd(f'colab upload "{path}" {REMOTE_ENV_FILE} -s {SESSION_NAME}', timeout=180)
@@ -202,7 +190,8 @@ def upload_env(model: str):
     run_cmd(f"colab ssh -s {SESSION_NAME} -- chmod 600 {REMOTE_ENV_FILE}", check=False, timeout=60)
 
 
-def launch(gpu: str = "L4", high_mem: bool = False, model: str = DEFAULT_MODEL, keepalive: bool = True):
+def launch(gpu: str = "L4", high_mem: bool = False, model: str = DEFAULT_MODEL, keepalive: bool = True,
+           fast_kernels: bool = True):
     print("=" * 65)
     print(f"  Colab VLM Foundation Server Manager ({SESSION_NAME})")
     print(f"  Models: {model} + SAM 2.1 (facebook/sam2.1-hiera-large)")
@@ -225,7 +214,7 @@ def launch(gpu: str = "L4", high_mem: bool = False, model: str = DEFAULT_MODEL, 
     print(f"[Step 2/4] Uploading server files to Colab VM...")
     run_cmd(f'colab upload "{LOCAL_SERVER_SCRIPT}" {REMOTE_SERVER_SCRIPT} -s {SESSION_NAME}', timeout=180)
     run_cmd(f'colab upload "{LOCAL_RUN_SCRIPT}" {REMOTE_RUN_SCRIPT} -s {SESSION_NAME}', timeout=180)
-    upload_env(model)
+    upload_env(model, fast_kernels)
     time.sleep(2.0)
 
     # 3. Launch runner script on remote node. It pip-installs and may fetch cloudflared before
@@ -273,14 +262,9 @@ def launch(gpu: str = "L4", high_mem: bool = False, model: str = DEFAULT_MODEL, 
     print(f"  Models: {model} + SAM 2.1 (facebook/sam2.1-hiera-large)")
     print(f"  Tunnel URL: {tunnel_url}")
     print("=" * 65)
-    print("\nTo run the simulation using this endpoint:")
-    print(f"  python src/so101_interactive_planner.py --backend colab --colab_url {tunnel_url} --perception vlm --decision_backend laya --env multi --auto\n")
-    print("Headless Laya training-data collection (see README, 'Collecting Laya Training Data'):")
-    print(f"  python src/so101_interactive_planner.py --backend colab --colab_url {tunnel_url} --perception vlm "
-          "--decision_backend none --headless --auto --episodes 500 --random_instructions --seed 1000 "
-          "--max_cycles 25 --perturb 1.0 --perturb_max 12 --perturb_per_step 2 --snapshots jpg --tags train\n")
-    print("Replay saved frames through this model for the backbone comparison:")
-    print(f"  python src/evaluation/replay_vlm.py run --colab_url {tunnel_url} --tag <benchmark tag>\n")
+    print("\nPut this line in .env (or pass --vlm_url) and run the simulation:")
+    print(f"  VLM_URL={tunnel_url}")
+    print("  python -m ddvla.run --auto\n")
     print("To stop the session and preserve compute units:")
     print("  python colab/launch_vlm.py --stop\n")
     if keepalive:
@@ -295,12 +279,13 @@ if __name__ == "__main__":
                         help="GPU for a new session (default L4; A100 for long data collection)")
     parser.add_argument("--high-mem", action="store_true", help="Request a high-RAM machine shape (Colab Pro)")
     parser.add_argument("--model", default=DEFAULT_MODEL,
-                        help=f"HF model id to serve (default {DEFAULT_MODEL}). Compared so far: "
-                             + ", ".join(KNOWN_MODELS))
+                        help=f"Hugging Face model id to serve (default {DEFAULT_MODEL})")
     parser.add_argument("--keepalive", action="store_true",
                         help="Only run the keep-alive loop for the existing session (after closing its terminal)")
     parser.add_argument("--no-keepalive", action="store_true",
                         help="Return after launch instead of keeping the VM alive from this terminal")
+    parser.add_argument("--no-fast-kernels", action="store_true",
+                        help="Skip flash-linear-attention and use the slower PyTorch path for Qwen3.5")
     args = parser.parse_args()
 
     if args.stop:
@@ -313,4 +298,5 @@ if __name__ == "__main__":
         else:
             print(f"[Colab Manager] No active session named '{SESSION_NAME}'.")
     else:
-        launch(args.gpu, args.high_mem, args.model, keepalive=not args.no_keepalive)
+        launch(args.gpu, args.high_mem, args.model, keepalive=not args.no_keepalive,
+               fast_kernels=not args.no_fast_kernels)
