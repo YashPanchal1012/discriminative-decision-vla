@@ -1,80 +1,42 @@
-# ==========================================
-# Bytecode & Python Cache
-# ==========================================
+# Python
 __pycache__/
 *.py[cod]
-*$py.class
-*.so
 .pytest_cache/
-
-# ==========================================
-# Virtual Environments & Build Artifacts
-# ==========================================
-.venv/
-env/
-venv/
-ENV/
+*.egg-info/
 build/
 dist/
-*.egg-info/
-.eggs/
+.venv/
+venv/
 
-# ==========================================
-# Model Weights, Checkpoints & Large Files
-# ==========================================
-*.h5
-*.hdf5
+# Model weights and checkpoints (fine-tuned Laya checkpoints included)
 *.pt
 *.pth
 *.bin
 *.safetensors
 *.ckpt
 *.onnx
-/models/
 /checkpoints/
-/weights/
 /hf_cache/
 
-# ==========================================
-# Interactive Teleop Captures & Logs
-# ==========================================
+# Run outputs: snapshots and terminal logs stay local; results/ is committed except training rows,
+# which regenerate from results/runs/ or, for synthetic rows, from a seed
 /data/
-**/interactive_plans/
-scratch/
-temp/
-tmp/
+/results/train/
 *.log
 *.mp4
-*.avi
 
-# ==========================================
-# Benchmark Run Output Dumps (keep test scenes & metadata, ignore run dumps)
-# ==========================================
-src/data/test_scenes/benchmark_report_*.json
-src/data/test_scenes/improved_cot_benchmark_results.json
-
-# ==========================================
-# IDE & System Files
-# ==========================================
+# Editors and OS
 .vscode/
 .idea/
 *.swp
-*.swo
-*~
 .DS_Store
 Thumbs.db
 
-# ==========================================
-# Environment Variables & Secrets
-# ==========================================
+# Secrets
 .env
 *.env
 !.env.example
 
-# ==========================================
-# Course Reports & Large Documents
-# ==========================================
-CSCI_5551_Interim_Report_1.pdf
-CSCI_5551_Interim_Report_2.pdf
-Interim_Report_1.tex
-Interim_Report_2.tex
+# Course reports (kept outside git)
+CSCI_5551_Interim_Report_*.pdf
+Interim_Report_*.tex

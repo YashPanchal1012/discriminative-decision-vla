@@ -1,0 +1,2 @@
+# Shell scripts run on the Colab Linux VM; CRLF line endings break bash there.
+*.sh text eol=lf

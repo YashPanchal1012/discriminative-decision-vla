@@ -1,0 +1,42 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ddvla"
+version = "0.2.0"
+description = "Discriminative decision layer for VLA control of the SO-101 arm (CSCI 5551, University of Minnesota)"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "robosuite==1.5.2",
+    "mujoco>=3.3,<3.10",
+    "numpy>=1.26",
+    "scipy",
+    "opencv-python",
+    "pillow",
+    "pynput",
+    "requests",
+]
+
+[project.optional-dependencies]
+# Laya also needs PyTorch, installed first for your CUDA version (see README)
+laya = ["laya>=0.4.34"]
+dev = ["pytest"]
+# Only to run colab/vlm_server.py on your own GPU instead of Colab (needs PyTorch too)
+server = ["fastapi", "uvicorn", "transformers", "accelerate", "qwen-vl-utils", "pydantic"]
+
+[project.scripts]
+ddvla-run = "ddvla.runtime.cli:main"
+ddvla-summarize = "ddvla.evaluation.summarize:main"
+ddvla-label = "ddvla.evaluation.label_decisions:main"
+
+[tool.setuptools.packages.find]
+include = ["ddvla*"]
+
+[tool.setuptools.package-data]
+ddvla = ["sim/assets/**/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

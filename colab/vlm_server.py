@@ -1,116 +1,137 @@
 """
 colab/vlm_server.py
 
-FastAPI server hosting Qwen/Qwen2.5-VL-7B-Instruct on an NVIDIA L4 GPU.
-Designed for execution on Google Colab Pro instances via google-colab-cli.
+Serves the project's VLM (Qwen/Qwen3.5-9B by default; VLM_MODEL_ID overrides it) and SAM 2 on a GPU behind a
+Cloudflare tunnel. Runs on Google Colab through colab/launch_vlm.py or colab/vlm_server.ipynb, or on any
+machine with a GPU:  python colab/vlm_server.py  (then use http://127.0.0.1:8000 as the VLM URL).
 
-Endpoints:
-- GET  /health   -> GPU memory allocation and model loading status
-- POST /ground   -> Zero-shot visual grounding from raw 512x512 overhead frames
-- POST /plan     -> Multimodal System 2 reasoning over dual camera streams
+  GET  /health    model id, GPU memory, "ready" or "loading"
+  POST /generate  images + prompt -> text. Every prompt is written client side, in ddvla/vlm/prompts.py.
+  POST /ground    image + object description -> box (Qwen bbox_2d on a 0 to 1000 scale) + SAM 2 mask
 
-Automated Cloudflare Tunnel:
-When started with --tunnel, launches cloudflared and writes the public HTTPS URL
-to /content/vlm_endpoint.txt.
+Qwen3.5 thinks before it answers by default. The server turns that off (enable_thinking=False) so answers come
+back as plain JSON quickly, and strips any <think> block that still appears.
+
+Qwen3.5's linear-attention layers run on the flash-linear-attention kernels when that package is installed, and
+on a much slower PyTorch path otherwise. A warm-up generation at start-up compiles the kernels and stops the
+server with a clear message if they fail; VLM_FAST_KERNELS=0 then forces the PyTorch path.
+
+With --tunnel, cloudflared starts in the background and the public HTTPS URL is written to
+/content/vlm_endpoint.txt.
 """
 
-import os
-import sys
-import json
-import re
-import time
-import base64
-import io
 import argparse
+import base64
+import importlib.util
+import io
+import json
+import os
+import re
 import subprocess
+import sys
 import threading
-from typing import Optional, Dict, Any, List
+import time
+from typing import Any, Dict, List
+
+FAST_KERNELS = os.environ.get("VLM_FAST_KERNELS", "1") != "0"
+if not FAST_KERNELS:
+    sys.modules["fla"] = None   # `import fla` now fails, so transformers takes its PyTorch path
 
 import torch
-from pydantic import BaseModel
-from PIL import Image
-
-from fastapi import FastAPI, HTTPException
-from fastapi.middleware.cors import CORSMiddleware
 import uvicorn
-from transformers import AutoProcessor, AutoModelForImageTextToText
-from qwen_vl_utils import process_vision_info
+from fastapi import FastAPI, HTTPException
+from PIL import Image
+from pydantic import BaseModel
+from transformers import AutoModelForImageTextToText, AutoProcessor
 
-# Initialize FastAPI
-app = FastAPI(title="SO-101 VLA Qwen3-VL-8B Server", version="1.0.0")
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+app = FastAPI(title="SO-101 VLM server", version="2.0.0")
 
-# Global model state
-MODEL_ID = os.environ.get("VLM_MODEL_ID", "Qwen/Qwen3-VL-8B-Instruct")
+MODEL_ID = os.environ.get("VLM_MODEL_ID", "Qwen/Qwen3.5-9B")
+SAM2_MODEL_ID = os.environ.get("SAM2_MODEL_ID", "facebook/sam2.1-hiera-large")   # "none" disables SAM 2
+# Qwen2.5-VL boxes are in pixels of its resized input; Qwen3-VL and Qwen3.5 boxes are on a 0 to 1000 scale
+BOX_COORDS = os.environ.get("VLM_BOX_COORDS") or ("absolute" if "qwen2.5" in MODEL_ID.lower() else "relative")
+# Vision patch size: 14 for Qwen2.5-VL, 16 for Qwen3-VL and Qwen3.5. Pre-resizing on the right grid sends
+# the 512 px views through unchanged instead of shrinking them to 504 px and scaling back up.
+PATCH_SIZE = 14 if "qwen2.5" in MODEL_ID.lower() else 16
+MAX_PIXELS = 512 * 512
+MIN_PIXELS = 256 * 28 * 28
+
+device = "cuda" if torch.cuda.is_available() else "cpu"
 model = None
 processor = None
-device = "cuda" if torch.cuda.is_available() else "cpu"
+sam_model = None
+sam_processor = None
 
 
 def load_model():
     global model, processor
-    print(f"[VLM Server] Initializing model: {MODEL_ID} on device: {device}...")
+    fla = FAST_KERNELS and importlib.util.find_spec("fla") is not None
+    print(f"[VLM Server] Loading {MODEL_ID} on {device} (fast linear-attention kernels: {'on' if fla else 'off'})...")
     t0 = time.time()
-    
-    # Load processor with max pixels configured for 512x512 low-latency
-    min_pixels = 256 * 28 * 28
-    max_pixels = 512 * 512
-    processor = AutoProcessor.from_pretrained(
+    # shortest_edge and longest_edge are pixel counts here, the image size limits the server sends to the model
+    processor = AutoProcessor.from_pretrained(MODEL_ID, size={"shortest_edge": MIN_PIXELS, "longest_edge": MAX_PIXELS})
+    model = AutoModelForImageTextToText.from_pretrained(
         MODEL_ID,
-        min_pixels=min_pixels,
-        max_pixels=max_pixels,
-    )
-    
-    # Load model in bfloat16 for optimal L4 Tensor Core utilization
+        dtype=torch.bfloat16 if device == "cuda" else torch.float32,
+        device_map="auto" if device == "cuda" else None,
+        low_cpu_mem_usage=True,
+    ).eval()
+    allocated_gb = torch.cuda.memory_allocated() / (1024 ** 3) if torch.cuda.is_available() else 0.0
+    print(f"[VLM Server] Model loaded in {time.time() - t0:.1f}s, GPU memory allocated {allocated_gb:.2f} GB")
+
+
+def warmup():
+    """One tiny generation at start-up: compiles the GPU kernels before the first real request, and fails here
+    with a clear message instead of in the middle of a run."""
+    messages = [{"role": "user", "content": [{"type": "image", "image": Image.new("RGB", (64, 64), "white")},
+                                             {"type": "text", "text": "Reply with OK."}]}]
+    t0 = time.time()
     try:
-        model = AutoModelForImageTextToText.from_pretrained(
-            MODEL_ID,
-            torch_dtype=torch.bfloat16 if device == "cuda" else torch.float32,
-            device_map="auto" if device == "cuda" else None,
-            low_cpu_mem_usage=True,
-        )
+        text, _ = run_vlm(messages, max_new_tokens=4, temperature=0.0)
     except Exception as e:
-        print(f"[VLM Server] AutoModelForImageTextToText fallback ({e}), attempting AutoModelForCausalLM...")
-        from transformers import AutoModelForCausalLM
-        model = AutoModelForCausalLM.from_pretrained(
-            MODEL_ID,
-            torch_dtype=torch.bfloat16 if device == "cuda" else torch.float32,
-            device_map="auto" if device == "cuda" else None,
-            low_cpu_mem_usage=True,
-        )
-    
-    elapsed = time.time() - t0
-    allocated_gb = torch.cuda.memory_allocated() / (1024**3) if torch.cuda.is_available() else 0.0
-    print(f"[VLM Server] Model loaded successfully in {elapsed:.2f}s! GPU VRAM allocated: {allocated_gb:.2f} GB")
+        hint = " Restart with VLM_FAST_KERNELS=0 to use the slower PyTorch path." if FAST_KERNELS else ""
+        raise SystemExit(f"[VLM Server] Warm-up generation failed: {e}.{hint}")
+    print(f"[VLM Server] Warm-up generation took {time.time() - t0:.1f}s: {text.strip()!r}")
+
+
+def load_sam():
+    """SAM 2 for box-prompted masks. If it fails, /ground still returns boxes and the client segments
+    locally with GrabCut, so a SAM problem never takes the VLM down."""
+    global sam_model, sam_processor
+    if SAM2_MODEL_ID.lower() == "none":
+        print("[VLM Server] SAM 2 disabled (SAM2_MODEL_ID=none).")
+        return
+    try:
+        from transformers import Sam2Model, Sam2Processor
+        t0 = time.time()
+        sam_processor = Sam2Processor.from_pretrained(SAM2_MODEL_ID)
+        sam_model = Sam2Model.from_pretrained(SAM2_MODEL_ID).to(device).eval()
+        print(f"[VLM Server] SAM 2 loaded: {SAM2_MODEL_ID} in {time.time() - t0:.1f}s")
+    except Exception as e:
+        sam_model = sam_processor = None
+        print(f"[VLM Server] SAM 2 unavailable ({e}); /ground will return boxes without masks.")
 
 
 class GroundRequest(BaseModel):
     image_base64: str
     target_description: str
-    temperature: float = 0.1
+    segment: bool = True          # also return a SAM 2 mask for the box
+    temperature: float = 0.0
     max_new_tokens: int = 256
 
 
-class PlanRequest(BaseModel):
-    overhead_image_base64: str
-    side_image_base64: str
-    task_instruction: str
-    telemetry: Optional[Dict[str, Any]] = None
-    temperature: float = 0.2
-    max_new_tokens: int = 512
+class GenerateRequest(BaseModel):
+    images_base64: List[str]
+    prompt: str
+    image_labels: List[str] = []   # optional caption placed before each image
+    temperature: float = 0.0
+    max_new_tokens: int = 768
 
 
 def decode_base64_image(b64_str: str) -> Image.Image:
     if "," in b64_str:
         b64_str = b64_str.split(",", 1)[1]
-    img_bytes = base64.b64decode(b64_str)
-    return Image.open(io.BytesIO(img_bytes)).convert("RGB")
+    return Image.open(io.BytesIO(base64.b64decode(b64_str))).convert("RGB")
 
 
 @app.get("/health")
@@ -119,248 +140,185 @@ def health():
     if torch.cuda.is_available():
         gpu_info = {
             "device_name": torch.cuda.get_device_name(0),
-            "allocated_gb": round(torch.cuda.memory_allocated(0) / (1024**3), 3),
-            "reserved_gb": round(torch.cuda.memory_reserved(0) / (1024**3), 3),
-            "total_gb": round(torch.cuda.get_device_properties(0).total_memory / (1024**3), 3),
+            "allocated_gb": round(torch.cuda.memory_allocated(0) / (1024 ** 3), 3),
+            "reserved_gb": round(torch.cuda.memory_reserved(0) / (1024 ** 3), 3),
+            "total_gb": round(torch.cuda.get_device_properties(0).total_memory / (1024 ** 3), 3),
         }
     return {
         "status": "ready" if model is not None else "loading",
         "model_id": MODEL_ID,
+        "box_coords": BOX_COORDS,
+        "sam_model_id": SAM2_MODEL_ID if sam_model is not None else None,
         "device": device,
         "gpu": gpu_info,
     }
+
+
+THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL)
+
+
+def strip_thinking(text: str) -> str:
+    """Drops a <think>...</think> block so callers parse only the answer. An unterminated block means the
+    reasoning ran out of tokens: keep the text as it is."""
+    return THINK_RE.sub("", text).strip()
+
+
+def run_vlm(messages: List[Dict[str, Any]], max_new_tokens: int, temperature: float):
+    """One chat turn through the VLM. Returns (output_text, processor_inputs)."""
+    from qwen_vl_utils import process_vision_info
+
+    gen_kwargs: Dict[str, Any] = {"max_new_tokens": max_new_tokens}
+    if temperature >= 0.01:
+        gen_kwargs.update(do_sample=True, temperature=temperature)
+    else:
+        gen_kwargs.update(do_sample=False)
+
+    # enable_thinking is read by the Qwen3.5 chat template and ignored by templates without it
+    text = processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True, enable_thinking=False)
+    image_inputs, video_inputs = process_vision_info(messages, image_patch_size=PATCH_SIZE)
+    inputs = processor(text=[text], images=image_inputs, videos=video_inputs, padding=True,
+                       return_tensors="pt").to(device)
+    with torch.no_grad():
+        generated_ids = model.generate(**inputs, **gen_kwargs)
+    trimmed = [out[len(inp):] for inp, out in zip(inputs.input_ids, generated_ids)]
+    output_text = processor.batch_decode(trimmed, skip_special_tokens=True, clean_up_tokenization_spaces=False)[0]
+    return output_text, inputs
+
+
+def parse_qwen_boxes(text: str) -> List[Dict[str, Any]]:
+    """[{"bbox_2d": [x1, y1, x2, y2], "label": ...}, ...] from Qwen output (fenced or bare, list or single
+    object). [] when the model reports nothing or the output does not parse."""
+    candidates = re.findall(r"```(?:json)?\s*(.*?)```", text, re.DOTALL) + [text]
+    for chunk in candidates:
+        match = re.search(r"(\[.*\]|\{.*\})", chunk, re.DOTALL)
+        if not match:
+            continue
+        try:
+            data = json.loads(match.group(1))
+        except Exception:
+            continue
+        items = data if isinstance(data, list) else [data]
+        boxes = []
+        for item in items:
+            if isinstance(item, dict):
+                box = item.get("bbox_2d") or item.get("bbox")
+                if isinstance(box, list) and len(box) == 4:
+                    boxes.append({"bbox_2d": [float(b) for b in box], "label": str(item.get("label", ""))})
+        return boxes
+    return []
+
+
+def box_to_pixels(box: List[float], image_size, inputs) -> List[float]:
+    """A Qwen bbox_2d to [x1, y1, x2, y2] pixels of the submitted image, clamped to it."""
+    w, h = image_size
+    x1, y1, x2, y2 = box
+    if BOX_COORDS == "absolute":
+        # Pixels of the resized model input: image_grid_thw counts patches of patch_size pixels
+        patch = getattr(processor.image_processor, "patch_size", 14)
+        _, grid_h, grid_w = [int(v) for v in inputs["image_grid_thw"][0]]
+        sx, sy = w / float(grid_w * patch), h / float(grid_h * patch)
+    else:
+        sx, sy = w / 1000.0, h / 1000.0
+    px = [x1 * sx, y1 * sy, x2 * sx, y2 * sy]
+    return [
+        min(max(px[0], 0.0), w - 1.0), min(max(px[1], 0.0), h - 1.0),
+        min(max(px[2], 0.0), w - 1.0), min(max(px[3], 0.0), h - 1.0),
+    ]
+
+
+def segment_box(image: Image.Image, box_xyxy: List[float]):
+    """SAM 2 mask for one box prompt. Returns (mask PNG as base64, predicted IoU)."""
+    inputs = sam_processor(images=image, input_boxes=[[box_xyxy]], return_tensors="pt").to(device)
+    with torch.no_grad():
+        out = sam_model(**inputs, multimask_output=False)
+    masks = sam_processor.post_process_masks(out.pred_masks.cpu(), inputs["original_sizes"])[0]
+    mask = masks.reshape(-1, masks.shape[-2], masks.shape[-1])[0].numpy().astype("uint8") * 255
+    buf = io.BytesIO()
+    Image.fromarray(mask).save(buf, format="PNG")
+    return base64.b64encode(buf.getvalue()).decode("utf-8"), float(out.iou_scores.reshape(-1)[0])
 
 
 @app.post("/ground")
 def ground_target(req: GroundRequest):
     if model is None or processor is None:
         raise HTTPException(status_code=503, detail="Model is still initializing")
-
     t0 = time.time()
     try:
         image = decode_base64_image(req.image_base64)
     except Exception as e:
         raise HTTPException(status_code=400, detail=f"Invalid image_base64: {e}")
 
+    # Qwen's native grounding format; asking for another box ordering invites axis swaps
     prompt = (
-        f"You are a robot vision perception module operating on a tabletop workspace.\n"
-        f"Target object to locate: \"{req.target_description}\".\n"
-        f"Detect the target object on the table and return its 2D bounding box normalized to [0, 1000] "
-        f"where [0, 0] is top-left and [1000, 1000] is bottom-right [ymin, xmin, ymax, xmax].\n"
-        f"If the object is elongated, estimate its orientation yaw angle in degrees (-90 to +90).\n"
-        f"Output strictly valid JSON with this exact schema:\n"
-        f"```json\n"
-        f"{{\n"
-        f"  \"target\": \"{req.target_description}\",\n"
-        f"  \"box_2d_1000\": [ymin, xmin, ymax, xmax],\n"
-        f"  \"confidence\": 0.95,\n"
-        f"  \"orientation_yaw_deg\": 0.0\n"
-        f"}}\n"
-        f"```"
+        f"Locate the {req.target_description} in this overhead image of a tabletop. "
+        f"Output its bbox coordinates in JSON format: "
+        f"[{{\"bbox_2d\": [x1, y1, x2, y2], \"label\": \"{req.target_description}\"}}]. "
+        f"If it is not visible, output []."
     )
+    messages = [{"role": "user", "content": [{"type": "image", "image": image}, {"type": "text", "text": prompt}]}]
+    output_text, inputs = run_vlm(messages, req.max_new_tokens, req.temperature)
+    vlm_ms = round((time.time() - t0) * 1000, 2)
 
-    messages = [
-        {
-            "role": "user",
-            "content": [
-                {"type": "image", "image": image},
-                {"type": "text", "text": prompt},
-            ],
-        }
-    ]
+    boxes = parse_qwen_boxes(strip_thinking(output_text))
+    if not boxes:
+        return {"success": False, "error": "No bounding box in model output", "raw_output": output_text,
+                "inference_time_ms": vlm_ms}
 
-    text = processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
-    image_inputs, video_inputs = process_vision_info(messages)
-    inputs = processor(
-        text=[text],
-        images=image_inputs,
-        videos=video_inputs,
-        padding=True,
-        return_tensors="pt",
-    ).to(device)
-
-    with torch.no_grad():
-        generated_ids = model.generate(
-            **inputs,
-            max_new_tokens=req.max_new_tokens,
-            temperature=req.temperature,
-            do_sample=False if req.temperature < 0.01 else True,
-        )
-
-    generated_ids_trimmed = [
-        out_ids[len(in_ids) :] for in_ids, out_ids in zip(inputs.input_ids, generated_ids)
-    ]
-    output_text = processor.batch_decode(
-        generated_ids_trimmed, skip_special_tokens=True, clean_up_tokenization_spaces=False
-    )[0]
-
-    # Parse JSON output
-    data = None
-    json_match = re.search(r"```json\s*(\{.*?\})\s*```", output_text, re.DOTALL)
-    if json_match:
-        try:
-            data = json.loads(json_match.group(1))
-        except Exception:
-            pass
-
-    if not data:
-        brace_match = re.search(r"(\{.*\})", output_text, re.DOTALL)
-        if brace_match:
-            try:
-                data = json.loads(brace_match.group(1))
-            except Exception:
-                pass
-
-    if not data or "box_2d_1000" not in data:
-        # Fallback coordinate regex: looks for 4 numbers
-        nums = re.findall(r"\b\d{1,4}\b", output_text)
-        if len(nums) >= 4:
-            box = [int(nums[0]), int(nums[1]), int(nums[2]), int(nums[3])]
-            data = {
-                "target": req.target_description,
-                "box_2d_1000": box,
-                "confidence": 0.70,
-                "orientation_yaw_deg": 0.0,
-            }
-        else:
-            return {
-                "success": False,
-                "error": "Failed to extract bounding box from model output",
-                "raw_output": output_text,
-                "inference_time_ms": round((time.time() - t0) * 1000, 2),
-            }
-
-    box = data.get("box_2d_1000", [0, 0, 0, 0])
-    conf = float(data.get("confidence", 0.85))
-    yaw = float(data.get("orientation_yaw_deg", 0.0))
-
-    return {
+    box_xyxy = box_to_pixels(boxes[0]["bbox_2d"], image.size, inputs)
+    result = {
         "success": True,
         "target": req.target_description,
-        "box_2d_1000": box,
-        "confidence": conf,
-        "orientation_yaw_deg": yaw,
+        "label": boxes[0]["label"],
+        "box_xyxy": [round(v, 2) for v in box_xyxy],   # pixels of the submitted image
+        "image_size": list(image.size),                # (width, height)
+        "box_coords": BOX_COORDS,
+        "mask_png_base64": None,
+        "mask_score": None,
         "raw_output": output_text,
-        "inference_time_ms": round((time.time() - t0) * 1000, 2),
+        "vlm_time_ms": vlm_ms,
     }
+    if req.segment and sam_model is not None:
+        t1 = time.time()
+        try:
+            result["mask_png_base64"], result["mask_score"] = segment_box(image, box_xyxy)
+        except Exception as e:
+            result["mask_error"] = str(e)
+        result["sam_time_ms"] = round((time.time() - t1) * 1000, 2)
+    result["inference_time_ms"] = round((time.time() - t0) * 1000, 2)
+    return result
 
 
-@app.post("/plan")
-def plan_system2(req: PlanRequest):
+@app.post("/generate")
+def generate(req: GenerateRequest):
+    """Images (in order) + prompt -> raw text."""
     if model is None or processor is None:
         raise HTTPException(status_code=503, detail="Model is still initializing")
-
+    if not req.images_base64:
+        raise HTTPException(status_code=400, detail="images_base64 must contain at least one image")
     t0 = time.time()
     try:
-        img_top = decode_base64_image(req.overhead_image_base64)
-        img_side = decode_base64_image(req.side_image_base64)
+        images = [decode_base64_image(b) for b in req.images_base64]
     except Exception as e:
         raise HTTPException(status_code=400, detail=f"Invalid image input: {e}")
 
-    telemetry_str = json.dumps(req.telemetry or {}, indent=2)
-    prompt = (
-        f"You are System 2 in a decoupled Vision-Language-Action robot manipulation pipeline.\n"
-        f"Task Instruction: \"{req.task_instruction}\"\n"
-        f"Current Robot Telemetry:\n{telemetry_str}\n\n"
-        f"Analyze Image 1 (Overhead Birdview) and Image 2 (Side-Angle View).\n"
-        f"Evaluate end-effector elevation, planar centering, and object state.\n"
-        f"Output strictly valid JSON with this schema:\n"
-        f"```json\n"
-        f"{{\n"
-        f"  \"reasoning\": \"Chain-of-thought analysis of clearances and task stage\",\n"
-        f"  \"current_stage\": \"INITIAL | APPROACHING | DESCENDING | GRASPING | LIFTING | COMPLETED\",\n"
-        f"  \"next_subgoal_intent\": \"APPROACH_PRE_GRASP | DESCEND_TO_OBJECT | GRASP_OBJECT | LIFT_OBJECT | HOLD_STABLE | RECOVERY_REOPEN\",\n"
-        f"  \"is_task_complete\": false,\n"
-        f"  \"eef_elevation_z\": 0.960,\n"
-        f"  \"gripper_aperture\": 1.745,\n"
-        f"  \"planar_error_mm\": 1.8,\n"
-        f"  \"serialized_record\": \"=== ROBOT & SCENE PERCEPTION RECORD ===\\n...\"\n"
-        f"}}\n"
-        f"```"
-    )
-
-    messages = [
-        {
-            "role": "user",
-            "content": [
-                {"type": "image", "image": img_top},
-                {"type": "image", "image": img_side},
-                {"type": "text", "text": prompt},
-            ],
-        }
-    ]
-
-    text = processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
-    image_inputs, video_inputs = process_vision_info(messages)
-    inputs = processor(
-        text=[text],
-        images=image_inputs,
-        videos=video_inputs,
-        padding=True,
-        return_tensors="pt",
-    ).to(device)
-
-    with torch.no_grad():
-        generated_ids = model.generate(
-            **inputs,
-            max_new_tokens=req.max_new_tokens,
-            temperature=req.temperature,
-            do_sample=False if req.temperature < 0.01 else True,
-        )
-
-    generated_ids_trimmed = [
-        out_ids[len(in_ids) :] for in_ids, out_ids in zip(inputs.input_ids, generated_ids)
-    ]
-    output_text = processor.batch_decode(
-        generated_ids_trimmed, skip_special_tokens=True, clean_up_tokenization_spaces=False
-    )[0]
-
-    plan_data = None
-    json_match = re.search(r"```json\s*(\{.*?\})\s*```", output_text, re.DOTALL)
-    if json_match:
-        try:
-            plan_data = json.loads(json_match.group(1))
-        except Exception:
-            pass
-
-    if not plan_data:
-        brace_match = re.search(r"(\{.*\})", output_text, re.DOTALL)
-        if brace_match:
-            try:
-                plan_data = json.loads(brace_match.group(1))
-            except Exception:
-                pass
-
-    if plan_data:
-        if "next_subgoal_intent" not in plan_data and "proposed_subgoal" in plan_data:
-            plan_data["next_subgoal_intent"] = plan_data["proposed_subgoal"]
-        if "proposed_subgoal" not in plan_data and "next_subgoal_intent" in plan_data:
-            plan_data["proposed_subgoal"] = plan_data["next_subgoal_intent"]
-        if "current_stage" not in plan_data and "manipulation_stage" in plan_data:
-            plan_data["current_stage"] = plan_data["manipulation_stage"]
-        if "is_task_complete" not in plan_data:
-            plan_data["is_task_complete"] = False
-
-    return {
-        "success": True if plan_data else False,
-        "plan": plan_data,
-        "raw_output": output_text,
-        "inference_time_ms": round((time.time() - t0) * 1000, 2),
-    }
+    content = []
+    for i, img in enumerate(images):
+        if i < len(req.image_labels):
+            content.append({"type": "text", "text": req.image_labels[i]})
+        content.append({"type": "image", "image": img})
+    content.append({"type": "text", "text": req.prompt})
+    output_text, _ = run_vlm([{"role": "user", "content": content}], req.max_new_tokens, req.temperature)
+    return {"success": True, "text": strip_thinking(output_text),
+            "inference_time_ms": round((time.time() - t0) * 1000, 2)}
 
 
 def run_tunnel(port: int = 8000, endpoint_file: str = "/content/vlm_endpoint.txt"):
-    """Spawns cloudflared in a background thread and extracts the public tunnel URL."""
+    """Starts cloudflared and writes the public tunnel URL to endpoint_file."""
     time.sleep(2.0)
     print(f"[Tunnel] Starting cloudflared tunnel on port {port}...")
     try:
-        proc = subprocess.Popen(
-            ["cloudflared", "tunnel", "--url", f"http://127.0.0.1:{port}"],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            bufsize=1,
-        )
+        proc = subprocess.Popen(["cloudflared", "tunnel", "--url", f"http://127.0.0.1:{port}"],
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
         for line in iter(proc.stdout.readline, ""):
             match = re.search(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com", line)
             if match:
@@ -379,16 +337,14 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--host", type=str, default="0.0.0.0")
-    parser.add_argument("--tunnel", action="store_true", help="Launch Cloudflare HTTPS tunnel")
+    parser.add_argument("--tunnel", action="store_true", help="Open a Cloudflare HTTPS tunnel")
     parser.add_argument("--endpoint-file", type=str, default="/content/vlm_endpoint.txt")
     args = parser.parse_args()
 
-    # Load weights prior to starting server
     load_model()
-
+    warmup()
+    load_sam()
     if args.tunnel:
-        t = threading.Thread(target=run_tunnel, args=(args.port, args.endpoint_file), daemon=True)
-        t.start()
-
+        threading.Thread(target=run_tunnel, args=(args.port, args.endpoint_file), daemon=True).start()
     print(f"[VLM Server] Starting Uvicorn on {args.host}:{args.port}...")
     uvicorn.run(app, host=args.host, port=args.port, log_level="info")

@@ -1,0 +1,22 @@
+<!--
+  Soda can: robosuite PickPlace can mesh and label (MIT), recentered and slimmed from 50 x 80 mm to
+  34 x 76 mm so it fits the 55 mm SO-101 jaw. ~48 g (empty can), matching the cylinder it replaced.
+-->
+<mujoco model="soda_can">
+  <asset>
+    <mesh file="meshes/soda_can.obj" name="soda_can_mesh"/>
+    <texture file="textures/soda.png" name="tex-soda" type="2d"/>
+    <material name="soda_label" texture="tex-soda" specular="0.5" shininess="0.6" reflectance="0.1"/>
+  </asset>
+  <worldbody>
+    <body>
+      <body name="object">
+        <geom pos="0 0 0" mesh="soda_can_mesh" type="mesh" material="soda_label" density="700"
+              friction="1 0.005 0.0001" solref="0.02 1" solimp="0.9 0.95 0.001" group="0" condim="4"/>
+      </body>
+      <site rgba="0 0 0 0" size="0.005" pos="0 0 -0.038" name="bottom_site"/>
+      <site rgba="0 0 0 0" size="0.005" pos="0 0 0.038" name="top_site"/>
+      <site rgba="0 0 0 0" size="0.005" pos="0.017 0.017 0" name="horizontal_radius_site"/>
+    </body>
+  </worldbody>
+</mujoco>

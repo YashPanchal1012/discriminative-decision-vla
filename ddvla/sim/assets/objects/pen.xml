@@ -1,0 +1,31 @@
+<!--
+  Pen: YCB 040_large_marker scan (google_16k, CC-BY 4.0, https://www.ycbbenchmarks.com) with its
+  original texture, a white dry-erase marker with a black cap and label. Recentered with its long
+  axis on local +Y and lightly smoothed. 121 mm long, 19 mm diameter, ~15 g.
+
+  Collision uses a hexagonal prism (18.6 mm across flats, 117 mm long, flat face down) instead of
+  the round scan: the round hull rolls out from under the SO-101's swing jaw (9/20 lifts), while a
+  hex barrel, like most real ballpoints, stays put. See log.md Challenge 47.
+-->
+<mujoco model="pen">
+  <asset>
+    <mesh file="meshes/marker.obj" name="pen_mesh"/>
+    <mesh file="meshes/pen_hex_collision.stl" name="pen_hex_mesh"/>
+    <texture file="textures/marker.png" name="tex-pen" type="2d"/>
+    <material name="pen_marker" texture="tex-pen" specular="0.3" shininess="0.4"/>
+  </asset>
+  <worldbody>
+    <body>
+      <body name="object">
+        <geom pos="0 0 0" mesh="pen_hex_mesh" type="mesh" rgba="0 0 0 0" density="420"
+              friction="1 0.005 0.0001" solref="0.02 1" solimp="0.9 0.95 0.001" group="0" condim="4"/>
+        <geom pos="0 0 0" mesh="pen_mesh" type="mesh" material="pen_marker"
+              contype="0" conaffinity="0" mass="1e-8" group="1"/>
+      </body>
+      <site rgba="0 0 0 0" size="0.005" pos="0 0 -0.0093" name="bottom_site"/>
+      <site rgba="0 0 0 0" size="0.005" pos="0 0 0.0097" name="top_site"/>
+      <!-- x component = bounding-circle radius (half length) used by robosuite -->
+      <site rgba="0 0 0 0" size="0.005" pos="0.0605 0.0605 0" name="horizontal_radius_site"/>
+    </body>
+  </worldbody>
+</mujoco>
