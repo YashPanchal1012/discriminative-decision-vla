@@ -11,7 +11,7 @@ Vision-language-action models such as RT-2 and OpenVLA write robot actions one t
 instruction + side and overhead camera views
         |
         v
-VLM: Qwen3.5-9B on a Colab GPU      plans the task once, e.g. PICK(red_cube) then PLACE(red_cube, left_of, blue_cube)
+VLM: Qwen3-VL-8B on a Colab GPU     plans the task once, e.g. PICK(red_cube) then PLACE(red_cube, left_of, blue_cube)
         |                           finds each object in the overhead view: a box, then a SAM 2 mask
         |                           describes the scene on every decision cycle
         v
@@ -86,11 +86,13 @@ Keep that terminal open. It sends a heartbeat every four minutes, which stops Co
 
 From the browser: open `colab/vlm_server.ipynb` in Colab, choose an L4 runtime, run all cells, and keep the tab open.
 
-Either way, the server prints a `trycloudflare.com` URL. Put it in `.env` as `VLM_URL=...`. The first start downloads about 20 GB of weights.
+Either way, the server prints a `trycloudflare.com` URL. Put it in `.env` as `VLM_URL=...`. The first start downloads about 18 GB of weights. Cloudflare sometimes refuses a new tunnel from a Colab VM. The server then logs the refusal and tries again for about 11 minutes, which is usually enough.
 
-The server runs Qwen3.5-9B with SAM 2 for object masks, with Qwen's thinking mode turned off so answers come back as plain JSON. It also installs `flash-linear-attention`, which runs Qwen3.5's linear-attention layers on fast kernels, and checks them with one short generation at start-up. If the server stops with "Warm-up generation failed", start it again with `python colab/launch_vlm.py --no-fast-kernels`, or untick `FAST_KERNELS` in the notebook. That path is slower but always works.
+The server runs Qwen3-VL-8B with SAM 2 for object masks, and checks the model with one short generation at start-up.
 
-On a machine with its own GPU you can also run `python colab/vlm_server.py` and use `http://127.0.0.1:8000`. The 9B model needs about 20 GB of GPU memory, so on a smaller card set `VLM_MODEL_ID=Qwen/Qwen3.5-2B` for testing. If Qwen3.5 turns out too slow on Colab, `VLM_MODEL_ID=Qwen/Qwen3-VL-8B-Instruct` switches back to the model every earlier run used.
+Qwen3.5-9B was the default from log.md Challenge 58 until its first Colab run in Challenge 62. There it answered perception queries 44% slower than Qwen3-VL-8B and put 4 of 30 grounding boxes more than 20 mm off, against none for Qwen3-VL-8B on the same images. It still works with `python colab/launch_vlm.py --model Qwen/Qwen3.5-9B`, or by changing `MODEL_ID` in the notebook. For that model the server turns Qwen's thinking mode off, so answers come back as plain JSON, and installs `flash-linear-attention` for its linear-attention layers. If it stops with "Warm-up generation failed", start it again with `--no-fast-kernels`, or untick `FAST_KERNELS` in the notebook.
+
+On a machine with its own GPU you can also run `python colab/vlm_server.py` and use `http://127.0.0.1:8000`. The 8B model needs about 18 GB of GPU memory, so on a smaller card set `VLM_MODEL_ID` to a smaller model for testing, such as `Qwen/Qwen3-VL-2B-Instruct`.
 
 ## Running a session
 
@@ -212,7 +214,7 @@ python -m ddvla.evaluation.label_decisions --tag train --exclude-ambiguous \
     --disjoint-from results/eval/decisions.jsonl --out results/train/decisions.jsonl
 ```
 
-On an L4 with Qwen3-VL-8B, one such episode took 2.6 to 3.8 minutes and gave about 15 labelled rows, as measured in log.md Challenge 54. Qwen3.5-9B has not been timed yet.
+On an L4 with Qwen3-VL-8B, one such episode took 2.6 to 3.8 minutes and gave about 15 labelled rows, as measured in log.md Challenge 54.
 
 ## Tests
 

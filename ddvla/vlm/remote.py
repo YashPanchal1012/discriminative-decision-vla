@@ -1,5 +1,5 @@
 """
-System 2: the VLM served from colab/vlm_server.py (default model Qwen/Qwen3.5-9B).
+System 2: the VLM served from colab/vlm_server.py (default model Qwen/Qwen3-VL-8B-Instruct).
 
   plan_task()  once per task, and again on REPLAN: instruction + both views -> PICK / PLACE skills
   perceive()   in step mode, every decision cycle: what the cameras show about the current step's object.

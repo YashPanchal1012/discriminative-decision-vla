@@ -1,23 +1,24 @@
 """
 colab/vlm_server.py
 
-Serves the project's VLM (Qwen/Qwen3.5-9B by default; VLM_MODEL_ID overrides it) and SAM 2 on a GPU behind a
-Cloudflare tunnel. Runs on Google Colab through colab/launch_vlm.py or colab/vlm_server.ipynb, or on any
+Serves the project's VLM (Qwen/Qwen3-VL-8B-Instruct by default; VLM_MODEL_ID overrides it) and SAM 2 on a GPU
+behind a Cloudflare tunnel. Runs on Google Colab through colab/launch_vlm.py or colab/vlm_server.ipynb, or on any
 machine with a GPU:  python colab/vlm_server.py  (then use http://127.0.0.1:8000 as the VLM URL).
 
   GET  /health    model id, GPU memory, "ready" or "loading"
   POST /generate  images + prompt -> text. Every prompt is written client side, in ddvla/vlm/prompts.py.
   POST /ground    image + object description -> box (Qwen bbox_2d on a 0 to 1000 scale) + SAM 2 mask
 
-Qwen3.5 thinks before it answers by default. The server turns that off (enable_thinking=False) so answers come
-back as plain JSON quickly, and strips any <think> block that still appears.
+Qwen3.5-9B, the default from log.md Ch. 58 until Ch. 62, still works with VLM_MODEL_ID=Qwen/Qwen3.5-9B. It thinks
+before it answers by default. The server turns that off (enable_thinking=False) so answers come back as plain
+JSON quickly, and strips any <think> block that still appears.
 
 Qwen3.5's linear-attention layers run on the flash-linear-attention kernels when that package is installed, and
 on a much slower PyTorch path otherwise. A warm-up generation at start-up compiles the kernels and stops the
 server with a clear message if they fail; VLM_FAST_KERNELS=0 then forces the PyTorch path.
 
 With --tunnel, cloudflared starts in the background and the public HTTPS URL is written to
-/content/vlm_endpoint.txt.
+/content/vlm_endpoint.txt. When trycloudflare.com refuses the tunnel, the server logs why and tries again.
 """
 
 import argparse
@@ -46,7 +47,9 @@ from transformers import AutoModelForImageTextToText, AutoProcessor
 
 app = FastAPI(title="SO-101 VLM server", version="2.0.0")
 
-MODEL_ID = os.environ.get("VLM_MODEL_ID", "Qwen/Qwen3.5-9B")
+# Qwen3-VL-8B grounded with no box over 12 mm off where Qwen3.5-9B missed by 20 to 45 mm on the same images,
+# and answered perception queries in 10.6 s instead of 15.3 s (log.md Ch. 62)
+MODEL_ID = os.environ.get("VLM_MODEL_ID", "Qwen/Qwen3-VL-8B-Instruct")
 SAM2_MODEL_ID = os.environ.get("SAM2_MODEL_ID", "facebook/sam2.1-hiera-large")   # "none" disables SAM 2
 # Qwen2.5-VL boxes are in pixels of its resized input; Qwen3-VL and Qwen3.5 boxes are on a 0 to 1000 scale
 BOX_COORDS = os.environ.get("VLM_BOX_COORDS") or ("absolute" if "qwen2.5" in MODEL_ID.lower() else "relative")
@@ -65,8 +68,11 @@ sam_processor = None
 
 def load_model():
     global model, processor
-    fla = FAST_KERNELS and importlib.util.find_spec("fla") is not None
-    print(f"[VLM Server] Loading {MODEL_ID} on {device} (fast linear-attention kernels: {'on' if fla else 'off'})...")
+    kernels = ""
+    if "qwen3.5" in MODEL_ID.lower():   # only Qwen3.5 has linear-attention layers
+        fla = FAST_KERNELS and importlib.util.find_spec("fla") is not None
+        kernels = f" (fast linear-attention kernels: {'on' if fla else 'off'})"
+    print(f"[VLM Server] Loading {MODEL_ID} on {device}{kernels}...")
     t0 = time.time()
     # shortest_edge and longest_edge are pixel counts here, the image size limits the server sends to the model
     processor = AutoProcessor.from_pretrained(MODEL_ID, size={"shortest_edge": MIN_PIXELS, "longest_edge": MAX_PIXELS})
@@ -312,25 +318,55 @@ def generate(req: GenerateRequest):
             "inference_time_ms": round((time.time() - t0) * 1000, 2)}
 
 
+# cloudflared names its API host, api.trycloudflare.com, in some error lines; only a tunnel subdomain is an endpoint
+TUNNEL_URL_RE = re.compile(r"https://(?!api\.)[a-zA-Z0-9-]+\.trycloudflare\.com")
+TUNNEL_ATTEMPTS = 8
+
+
 def run_tunnel(port: int = 8000, endpoint_file: str = "/content/vlm_endpoint.txt"):
-    """Starts cloudflared and writes the public tunnel URL to endpoint_file."""
+    """
+    Starts cloudflared and writes the public tunnel URL to endpoint_file.
+
+    trycloudflare.com sometimes refuses a new quick tunnel with HTTP 429, and cloudflared then exits without a
+    URL. On 2026-11-29 that happened on a Colab VM, which shares its address with many other users, and the same
+    command worked a few minutes later (log.md Ch. 62). So an exit without a URL is reported with cloudflared's
+    last lines and retried with a growing pause, about 11 minutes in all, inside launch_vlm.py's wait.
+    """
     time.sleep(2.0)
-    print(f"[Tunnel] Starting cloudflared tunnel on port {port}...")
-    try:
-        proc = subprocess.Popen(["cloudflared", "tunnel", "--url", f"http://127.0.0.1:{port}"],
-                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+    for attempt in range(1, TUNNEL_ATTEMPTS + 1):
+        print(f"[Tunnel] Starting cloudflared tunnel on port {port} (attempt {attempt}/{TUNNEL_ATTEMPTS})...")
+        try:
+            proc = subprocess.Popen(["cloudflared", "tunnel", "--url", f"http://127.0.0.1:{port}"],
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+        except Exception as e:
+            print(f"[Tunnel Error] Failed to launch cloudflared: {e}")
+            return
+        url, last_lines = None, []
+        # Keep reading after the URL appears, so the pipe never fills up and stalls cloudflared, and so a tunnel
+        # that fails later says so in server.log
         for line in iter(proc.stdout.readline, ""):
-            match = re.search(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com", line)
+            match = TUNNEL_URL_RE.search(line) if url is None else None
             if match:
                 url = match.group(0)
                 print("\n" + "=" * 60)
                 print(f"[TUNNEL ACTIVE] Public Colab VLM Endpoint: {url}")
                 print("=" * 60 + "\n")
                 with open(endpoint_file, "w") as f:
-                    f.write(url.strip())
-                break
-    except Exception as e:
-        print(f"[Tunnel Error] Failed to launch cloudflared: {e}")
+                    f.write(url)
+            elif url is None:
+                last_lines = (last_lines + [line.strip()])[-3:]
+            elif " ERR " in line:
+                print(f"[Tunnel] {line.strip()}")
+        proc.wait()
+        if url is not None:
+            print(f"[Tunnel Error] cloudflared stopped (exit code {proc.returncode}); {url} no longer works.")
+            return
+        print(f"[Tunnel Error] cloudflared exited (code {proc.returncode}) without a URL: {' | '.join(last_lines)}")
+        if attempt < TUNNEL_ATTEMPTS:
+            pause = min(30 * attempt, 120)
+            print(f"[Tunnel] Trying again in {pause} s...")
+            time.sleep(pause)
+    print(f"[Tunnel Error] No tunnel after {TUNNEL_ATTEMPTS} attempts. The server itself is still up on port {port}.")
 
 
 if __name__ == "__main__":

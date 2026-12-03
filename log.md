@@ -10,7 +10,7 @@
 
 Vision-language-action models either generate low-level actions token by token at 5 to 10 Hz, which is slow, or run one end-to-end policy that struggles to recover from states it has not seen. This project splits the work instead:
 
-- **System 2, the VLM**: Qwen3.5-9B served from a Colab GPU. It plans the task once as PICK and PLACE skills, grounds each object in the overhead view with a box that SAM 2 turns into a mask, and in step mode describes the scene on every decision cycle. Earlier phases used Gemini, a local 4-bit Qwen2.5-VL and Qwen3-VL-8B; Challenge 58 explains the final choice.
+- **System 2, the VLM**: Qwen3-VL-8B served from a Colab GPU. It plans the task once as PICK and PLACE skills, grounds each object in the overhead view with a box that SAM 2 turns into a mask, and in step mode describes the scene on every decision cycle. Earlier phases used Gemini and a local 4-bit Qwen2.5-VL. Challenge 58 switched to Qwen3.5-9B, and Challenge 62 switched back after its first Colab run.
 - **System 1, Laya**: Convai Innovations' ModernBERT decision model. It reads a text record of telemetry and VLM perception and picks one of five options written from the plan: redo the previous step, the current step, the next step, RECOVER or REPLAN. In direction mode, which Challenge 59 adds as setups C and D, Laya picks one of nine small moves instead, and after planning the VLM is called again only at three checkpoints. H2O-Lightning was tried first and dropped in Challenge 4.
 - **Telemetry guard and controller**: the guard checks each choice against gripper height, jaw angle and servo load, then the controller runs the step with inverse kinematics and joint trajectories. Simulator object positions are never used to drive the arm.
 
@@ -18,7 +18,7 @@ Vision-language-action models either generate low-level actions token by token a
  [ instruction + side and overhead views ]
                   |
                   v
- [ System 2: Qwen3.5-9B on Colab ]   plans once, grounds objects, describes the scene each cycle
+ [ System 2: Qwen3-VL-8B on Colab ]  plans once, grounds objects, describes the scene each cycle
                   |
                   v
  [ System 1: Laya ]                  picks among options written from the plan
@@ -928,6 +928,31 @@ The code lives in the `ddvla` package. The README has the layout and the command
 
 ---
 
+### Challenge 62: First Colab Run of Qwen3.5-9B in All Three Setups
+- **Problem**: Challenge 58 made Qwen3.5-9B the project's VLM without running it on Colab, and setups C and D had only run offline with the mock VLM and color grounding. Before any Laya data is collected, the whole pipeline needed one short run against the real model. Two launch problems came first. The first `colab new` failed and showed only "Exit code 1". On the second try the server loaded, but the launcher kept waiting for a tunnel URL that never came.
+- **Root Causes**:
+  1. *Cloudflare refused the tunnel*: trycloudflare.com answered the quick tunnel request with HTTP 429, "Tunnelstore request failed", and cloudflared exited. A Colab VM shares its address with many other users, so the limit is probably per address. The server's tunnel thread ended quietly when cloudflared exited, so nothing in `server.log` said why, and the launcher would have polled for about 20 minutes. Starting cloudflared again by hand on the VM worked two minutes after a refused attempt.
+  2. *A lost error message*: the launcher decoded its child processes' output with the Windows default, cp1252. The colab CLI can write UTF-8 box drawing and the VM's logs are UTF-8 with tqdm bars. One byte that cp1252 cannot decode crashed the subprocess reader thread and threw the CLI's message away. The reason for the first failure is still unknown. The account had a T4 and a CPU runtime open at the time, and the T4 was gone when the second attempt succeeded.
+- **Fix Applied**:
+  - `colab/vlm_server.py`: when cloudflared exits without a URL, the server prints cloudflared's last lines and starts it again, up to eight times with pauses of 30 to 120 s, about 11 minutes in all, which fits inside the launcher's wait. Once the URL is up it keeps reading cloudflared's output, so the pipe never fills, and prints any later ERR line. The URL pattern skips api.trycloudflare.com, which a cloudflared error line can contain.
+  - `colab/launch_vlm.py`: every child process writes UTF-8, the launcher decodes it as UTF-8 and replaces any byte that does not decode, and its own output no longer stops on a character that a redirected console cannot show.
+  - `colab/run_server.sh`: the server runs unbuffered, so `server.log` is current when the launcher prints its tail after a failure. The notebook was rebuilt with `make_notebook.py`.
+  - Checked offline: the new tunnel code against a scripted cloudflared, for two refusals followed by a tunnel, eight refusals, and a first-try success; and the launcher on a failing colab command, which now shows the CLI's error text.
+- **Test setup**: one L4 session of about 65 minutes. Each setup ran the first six scenes of the Challenge 56 benchmark, seed 2000 with random instructions, so every episode pairs with the Qwen3-VL-8B run on the same scene: the pen placed behind the blue cube, two red cube picks, the blue cube placed right of the green cube, a blue cube pick, and the soda can placed right of the pen. Step mode ran with the rule and light probes, `--perturb 0.4 --perturb_max 3`, then setup D, then setup C with `checkpoints/laya-moves`. The three runs are tagged `smoke` and `smoke-qwen35`.
+- **Results**:
+  - *Server*: Qwen3.5-9B loaded in 72 s and took 17.5 GB, 19.1 GB of the L4's 23 GB with SAM 2. The flash-linear-attention warm-up passed in 49 s. transformers warned that `causal_conv1d` is not installed and used its slower reference code for Qwen3.5's convolution layers. All 18 plans and all 107 perception answers parsed.
+  - *Success*: each setup verified 4 of 6 episodes with no false successes. Step mode took 340 s and 26.2 VLM calls per episode, and setups C and D took 52 and 51 s with 7.2 calls. Setup C's Laya chose the rule's move on all 136 decisions at a median of 59 ms, so C and D ran move for move the same. The Qwen3-VL-8B benchmark verified 3 of the same 6 scenes. The difference is the blue cube placement, which lost its cube in the benchmark and now passes in all three setups, so it comes from the fixes in Challenges 57 and 60 rather than the model.
+  - *Latency*: plans took a median of 8.7 to 8.9 s against 8.4 s for Qwen3-VL-8B, and grounding calls 3.7 s against 3.3 s. A perception answer took a median of 15.3 s against 10.6 s, 44% slower, which is what makes step mode slow.
+  - *Grounding*: the planning snapshots of the two runs match pixel for pixel, so both models saw the same overhead images. The median error was the same, about 2.5 mm, but Qwen3.5-9B put 4 of 30 boxes more than 20 mm off, at 24.9, 25.2, 27.3 and 45.3 mm, while Qwen3-VL-8B had none and a worst case of 11.9 mm. At direction-mode checkpoints, 3 of 7 groundings were 35.6 to 37.1 mm off, two of them on the pen lying 72 mm from the blue cube. One box got a SAM 2 IoU of 0.008, so it held bare table.
+  - *Perception in step mode*: on live decisions in the same six scenes, gripper status was right 56% of the time against 51% for Qwen3-VL-8B, arm relation 33% against 42%, object grasped 69% against 52%, and object on table 74% against 42%. The benchmark ran older code, so the two models did not see exactly the same states. The errors now lean the other way. Qwen3-VL-8B read open jaws as CLAMPED 25 of 41 times, while Qwen3.5-9B read a held object as OPEN 16 of 25 times, and all 7 of its CLOSED answers were wrong. Those CLOSED answers did the most damage. Each came with AWAY_FROM_OBJECT and made the rule send RECOVER, which accounts for 7 of the 8 wrong RECOVER decisions in step mode, and twice it opened the jaws on a held object, once right after a grasp had closed at the servo's 3.35 N*m limit.
+  - *Step mode re-approaches a stale position after an empty grasp*: in episode 2 the red cube's box was 24.9 mm off. DESCEND pushed the cube, GRASP closed on nothing, and the guard sent APPROACH twice more to the same cached position, because only RECOVER grounds again. The planar error in the telemetry read about 4 mm the whole time, since it is measured against the grounded position. The cube was pushed about 16 cm before RECOVER found it, and the episode took 24 perception calls and 447 s. Setups C and D got the same box, and their missed-grasp checkpoint grounded the cube again and grasped it on the next try.
+  - *Placement*: the failures left are the two placement spots the planner clamped into reach, 72 mm from the blue cube and 66 mm from the pen. The pen task failed in every setup, since the clamped spot is not behind the cube. In setups C and D the soda can stood upright 34.4 mm from its spot by simulator truth, outside the 30 mm tolerance, so the checkpoint called it a miss and the episode was abandoned after three moves that changed nothing. The simulator check passes it, since the can is right of the pen. Step mode tipped the can over. A long object also settles away from where it is released: every pen release in setups C and D was within 5 mm of the spot, but the pen's center ended 19 to 44 mm from it.
+  - *Compute*: the account used 2.41 compute units per hour with the L4 attached and 0.08 without it, so the L4 costs about 2.3 units per hour.
+- **Decision, 2026-12-01**: the default VLM went back to Qwen3-VL-8B in `launch_vlm.py`, `run_server.sh`, `vlm_server.py` and the notebook. Setups C and D lean on grounding rather than per-cycle perception, and on the same images Qwen3-VL-8B grounded without a large miss and answered faster. Qwen3.5-9B still runs with `--model Qwen/Qwen3.5-9B`, and flash-linear-attention is now installed only for it. Qwen3-VL-8B's processor was checked offline on the current server code: the 512 px views stay 512 px on the 32 px grid, the prompt carries no thinking tag, and boxes convert to the right pixels. It has not run on Colab with this server code yet.
+- **Still open**: the clamped placement spots, a placement check that rejects placements the task accepts, and step mode's APPROACH after an empty grasp.
+
+---
+
 ## 3. Summary of Created & Modified Files
 
 Rows before Challenge 58 name files at their old paths. Challenge 58 moved the code into the `ddvla` package:
@@ -949,6 +974,9 @@ Rows before Challenge 58 name files at their old paths. Challenge 58 moved the c
 
 | File | Status | Description |
 |---|---|---|
+| `colab/vlm_server.py`, `vlm_server.ipynb`, `launch_vlm.py`, `run_server.sh` | **Modified** | Ch. 62: a refused tunnel is logged and retried; child output is read as UTF-8; the server log is unbuffered. |
+| `colab/`, `ddvla/vlm/remote.py` | **Modified** | Ch. 62: default VLM back to Qwen3-VL-8B; flash-linear-attention installed only for Qwen3.5. |
+| `results/runs/20261129_*_smoke-A`, `_smoke-C`, `_smoke-D` | **Added** | Ch. 62: the first Qwen3.5-9B runs on Colab, in step mode and setups C and D, tagged `smoke`. |
 | `ddvla/decision/direction.py`, `ddvla/runtime/direction_session.py` | **Created** | Ch. 59: direction mode, setups C and D: moves, rule, text record, goal tracker, the loop with VLM checkpoints. MOVE_UP worded in the record's terms; a rejected DONE counts toward the idle limit. |
 | `ddvla/runtime/session.py` | **Modified** | Ch. 59: a subclass can require Laya, so setup C stops when Laya fails to load instead of running the rule. |
 | `ddvla/sim/assets/so101/gripper.xml` | **Modified** | Ch. 60: flat box pads on the finger faces replace the jaw meshes as colliders. |
