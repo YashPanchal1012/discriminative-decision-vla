@@ -125,7 +125,7 @@ The most used options are below. `python -m ddvla.run --help` lists the rest.
 | `--max_cycles N` | End an episode as a timeout after N decision cycles |
 | `--headless` | No viewer window; cameras still render offscreen |
 | `--perception hsv` | Color grounding instead of VLM grounding; works for the cubes only |
-| `--laya_checkpoint DIR` | Use a fine-tuned Laya checkpoint instead of the published zero-shot model |
+| `--laya_checkpoint DIR` | Use a fine-tuned Laya checkpoint, a local folder or a Hugging Face repo id, instead of the published zero-shot model |
 | `--tags a,b` | Labels stored with the run, used to filter and group results |
 
 Unattended runs freeze the physics while a VLM query is pending, so the decision acts on the scene the VLM saw and VLM latency cannot change the outcome. log.md Challenge 57 has the details.
@@ -135,9 +135,9 @@ Unattended runs freeze the physics while a VLM query is pending, so the decision
 Start a session with the viewer, click the terminal, press T and type a task.
 
 ```bash
-python -m ddvla.run --mode direction --laya_checkpoint checkpoints/laya-moves --vlm mock --perception hsv --seed 7   # setup C
-python -m ddvla.run --mode direction --decider rules --vlm mock --perception hsv --seed 7                            # setup D
-python -m ddvla.run --decider rules --vlm mock --perception hsv --seed 7                                             # setup A
+python -m ddvla.run --mode direction --laya_checkpoint yashpanchal1012/so101-laya-moves --vlm mock --perception hsv --seed 7   # setup C
+python -m ddvla.run --mode direction --decider rules --vlm mock --perception hsv --seed 7                                      # setup D
+python -m ddvla.run --decider rules --vlm mock --perception hsv --seed 7                                                       # setup A
 ```
 
 Offline, the mock VLM reads the task from the words themselves. Name the objects as "red cube", "green cube" or "blue cube", and the relation as "to the left of", "to the right of", "in front of", "behind" or "next to". Left and right are the robot's, "in front of" is closer to the robot base and "behind" is farther from it. One object and no relation is a pick, such as "Lift the blue cube". Two objects and a relation is a pick and place, such as "Put the green cube behind the red cube". With the Colab VLM, any wording works, and the pen and the can can be found too.
@@ -149,8 +149,8 @@ Without `--auto`, P proposes the next step or move and X runs it, so you can rea
 In step mode the VLM looks at the scene before every step. Direction mode moves that work to the decision layer. The VLM plans the task and finds the objects once, and then the decider picks one small move at a time from telemetry and that cached scene, so no decision waits for the VLM.
 
 ```bash
-python -m ddvla.run --auto --mode direction --laya_checkpoint checkpoints/laya-moves   # setup C: Laya picks each move
-python -m ddvla.run --auto --mode direction --decider rules                            # setup D: a rule picks each move
+python -m ddvla.run --auto --mode direction --laya_checkpoint yashpanchal1012/so101-laya-moves   # setup C: Laya picks each move
+python -m ddvla.run --auto --mode direction --decider rules                                      # setup D: a rule picks each move
 ```
 
 There are nine moves: forward, back, left, right, up, down, close, open and done. Forward is away from the robot base and left is the robot's left. A move goes until the gripper lines up with the current target on that axis, or reaches the travel or grasp height, and at most 6 cm with open jaws or 12 cm while carrying. The current target is the object during a pick and the placement spot during a place. A move that heads away from the target still goes 1 cm, so a wrong choice costs a detour instead of a crash.
@@ -172,13 +172,15 @@ python -m ddvla.decision.finetune --base checkpoints/laya-moves-1 --data results
 
 These settings fit the 8 GB laptop GPU. Micro-batch 1 keeps a full fine-tune of Laya's 395M parameters at about 7.9 GB, and each pass over 3,000 rows takes about 50 minutes. One pass from the published model is not reliable: two runs on similar rows reached 96% and 89%, and the weaker one got only half of the MOVE_UP rows right. The second command continues from the first with `--base`. Larger micro-batches spill into system memory and stall, and `--freeze_encoder`, which trains only the decision head, was no better than guessing after 300 steps. On a 16 GB or larger GPU, leave out `--micro_batch` and `--grad_accum` and train for more epochs.
 
-The checkpoint in `checkpoints/laya-moves` came from two such passes: the first on rows from before the release-height change in log.md Challenge 60, the second continuing from it on the current rows. It chose the rule's move on 97.6% of the 900 held-out rows and on 506 of 521 states logged in real setup D runs, at about 50 ms per decision on the laptop GPU. `--base` is also how to adapt a checkpoint when the states it reads change. Checkpoints are not in git, so each machine trains its own or copies `checkpoints/laya-moves` from a teammate.
+The project's checkpoint came from two such passes: the first on rows from before the release-height change in log.md Challenge 60, the second continuing from it on the current rows. It chose the rule's move on 97.6% of the 900 test rows and on 506 of 521 states logged in real setup D runs, at about 50 ms per decision on the laptop GPU. The test rows are not strictly held out: 11 of them also appear in the training or calibration rows, because distances are rounded to 0.1 cm and identical records repeat. `--base` is also how to adapt a checkpoint when the states it reads change.
+
+The checkpoint is published on the Hugging Face Hub as [`yashpanchal1012/so101-laya-moves`](https://huggingface.co/yashpanchal1012/so101-laya-moves). `--laya_checkpoint` takes that id directly, so a fresh clone downloads it on first use, about 840 MB. Checkpoints you train yourself go in `checkpoints/`, which git ignores because the weights are too large for GitHub. Always pass `--laya_checkpoint` for setup C. Without it, direction mode loads the published zero-shot model, which chose the right move on only 19% of rows.
 
 To test a checkpoint on real states, label a direction-mode run and score the checkpoint on it:
 
 ```bash
 python -m ddvla.evaluation.label_moves --tag my-run --out results/eval/moves.jsonl
-python -m ddvla.evaluation.score_laya results/eval/moves.jsonl --checkpoint checkpoints/laya-moves
+python -m ddvla.evaluation.score_laya results/eval/moves.jsonl --checkpoint yashpanchal1012/so101-laya-moves
 ```
 
 `label_moves` gives each decision two labels: the rule applied to what the decider saw, and the rule applied to simulator truth. Rows where the two differ are tagged perception-limited, because no decider reading the perceived state could have known better. `--explore 0.3` makes a run execute a random move now and then, which visits off-nominal states and gives more varied rows. Each row keeps the option texts its run logged, so after changing the options in `direction.py`, add `--current-options` to score a newer checkpoint on older runs.

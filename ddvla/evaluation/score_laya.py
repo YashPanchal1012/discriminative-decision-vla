@@ -19,7 +19,7 @@ from .summarize import wilson
 def main():
     ap = argparse.ArgumentParser(description="Score a Laya model on labelled rows.")
     ap.add_argument("rows", help="Labelled JSONL")
-    ap.add_argument("--checkpoint", default=None, help="Fine-tuned checkpoint directory (default: zero-shot)")
+    ap.add_argument("--checkpoint", default=None, help="Fine-tuned checkpoint: a local directory or a Hugging Face repo id (default: zero-shot)")
     ap.add_argument("--limit", type=int, default=None, help="Score only the first N rows")
     ap.add_argument("--skip-tag", default=None, help="Leave out rows with this tag, e.g. perception-limited")
     ap.add_argument("--out", default=None, help="Also write each row's prediction to this JSONL")
