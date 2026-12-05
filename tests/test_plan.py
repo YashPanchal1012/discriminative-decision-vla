@@ -8,7 +8,7 @@ import pytest
 from ddvla.config import CONFIG
 from ddvla.decision import guard
 from ddvla.decision.step_options import RECOVER_KEY, REPLAN_KEY, build_step_options
-from ddvla.planning.plan import PlanError, Skill, expand_plan, parse_skills
+from ddvla.planning.plan import PlanError, Skill, UnreachablePlacement, expand_plan, parse_skills
 from ddvla.vlm.mock import MockVLM
 
 POSITIONS = {"red_cube": (-0.25, 0.05), "blue_cube": (-0.30, -0.06), "green_cube": (-0.33, 0.15)}
@@ -69,6 +69,37 @@ def test_option_window_and_guard():
 def test_rule_fallback_recovers_on_visible_failure():
     assert guard.rule_fallback({"gripper_status": "CLOSED", "object_grasped": False}, 3) == ("recover", -1)
     assert guard.rule_fallback({"gripper_status": "OPEN"}, 3) == ("step", 3)
+
+
+PLACE_RED_BEHIND_BLUE = [Skill("PICK", "red_cube"), Skill("PLACE", "red_cube", "blue_cube", "behind")]
+
+
+def base_x(r: float) -> float:
+    """World X of a point straight ahead of the robot base at radius r."""
+    return CONFIG.ROBOT_BASE_XY[0] + r
+
+
+def test_out_of_reach_spot_that_lands_on_an_object_is_refused():
+    """A blue cube 0.30 m out puts the spot behind it 0.365 m out. The nearest reachable point, at the 0.31 m
+    reach limit, is 10 mm from the blue cube's center, so the red cube would land on it (log.md Challenge 63)."""
+    assert issubclass(UnreachablePlacement, PlanError)   # both sessions' plan handlers catch it
+    positions = {"red_cube": (-0.30, -0.15), "blue_cube": (base_x(0.30), 0.0)}
+    with pytest.raises(UnreachablePlacement, match="outside the arm's reach.*overlap the blue cube"):
+        expand_plan("Put the red cube behind the blue cube", PLACE_RED_BEHIND_BLUE, positions)
+    # Offline labelling rebuilds what older runs executed: the clamped spot, with a warning
+    plan = expand_plan("Put the red cube behind the blue cube", PLACE_RED_BEHIND_BLUE, positions,
+                       refuse_unreachable=False)
+    assert plan.steps[4].place_xy[0] == pytest.approx(base_x(CONFIG.REACH_RADIUS_M[1]))
+    assert any("clamped" in w for w in plan.warnings)
+
+
+def test_spot_just_outside_reach_is_still_clamped():
+    """10 mm past the reach limit, the clamped spot still leaves a 15 mm gap, so the plan stands with a warning."""
+    positions = {"red_cube": (-0.30, -0.15), "blue_cube": (base_x(0.255), 0.0)}
+    plan = expand_plan("Put the red cube behind the blue cube", PLACE_RED_BEHIND_BLUE, positions)
+    x, y = plan.steps[4].place_xy
+    assert x == pytest.approx(base_x(CONFIG.REACH_RADIUS_M[1])) and y == pytest.approx(0.0)
+    assert any("clamped" in w for w in plan.warnings)
 
 
 def test_mock_vlm_plans_from_the_instruction():

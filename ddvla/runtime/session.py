@@ -39,8 +39,8 @@ from ..evaluation.results_log import RunLogger, git_info, host_info
 from ..evaluation.sim_truth import sim_ground_truth
 from ..paths import REPO_ROOT
 from ..perception.grounding import ObjectLocator
-from ..planning.plan import (PlanError, TaskPlan, default_instruction, expand_plan, parse_skills,
-                             random_instruction, sibling_step)
+from ..planning.plan import (PlanError, TaskPlan, UnreachablePlacement, default_instruction, expand_plan,
+                             parse_skills, random_instruction, sibling_step)
 from ..sim.scene import CONTROL_FREQ, make_env, render
 from ..vlm import CountingVLM, make_vlm
 from .console import (TeeLogger, print_decision_banner, print_session_banner, print_task_plan, redact_argv,
@@ -343,13 +343,19 @@ class Session:
                              warnings=list(self.plan.warnings), plan=plan_record(self.plan))
             self.auto_trigger = bool(self.args.auto)
         except PlanError as e:
-            print(f"\n[Task Planning #{q_id}] Plan rejected: {e}")
-            if data.get("_raw"):
+            # A refused task had a sound plan whose placement spot is out of reach, so a new VLM answer would
+            # not help: the episode ends before the arm moves, in interactive sessions too.
+            refused = isinstance(e, UnreachablePlacement)
+            print(f"\n[Task Planning #{q_id}] {'Task refused' if refused else 'Plan rejected'}: {e}")
+            if data.get("_raw") and not refused:
                 print(f"             Raw VLM output: {data['_raw']}")
             self.results.log("plan", query=q_id, instruction=inst, valid=False, latency_s=round(elapsed, 3),
-                             error=str(e), skills=data.get("steps"), raw=data.get("_raw"))
+                             error=str(e), unreachable=refused, skills=data.get("steps"), raw=data.get("_raw"))
             self.auto_trigger = False
-            if self.args.episodes:   # unattended: count it and move on to the next scene
+            if refused:
+                self.results.end_episode("unreachable", reason=str(e))
+                self.finish_episode()
+            elif self.args.episodes:   # unattended: count it and move on to the next scene
                 self.results.end_episode("abandoned", reason="plan rejected")
                 self.finish_episode()
 

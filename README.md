@@ -44,7 +44,7 @@ ddvla/                    the Python package
   evaluation/             results log, simulator truth, labels and training rows, success check, tables
 colab/                    the VLM server and two ways to start it on Colab
 tests/                    pytest suite, about 10 seconds
-results/                  logged runs and the labelled decision set, committed
+results/                  logged runs, offline comparisons and labelled rows, mapped to log.md in results/README.md
 figures/                  report figures
 log.md                    engineering log
 ```
@@ -142,7 +142,7 @@ python -m ddvla.run --decider rules --vlm mock --perception hsv --seed 7        
 
 Offline, the mock VLM reads the task from the words themselves. Name the objects as "red cube", "green cube" or "blue cube", and the relation as "to the left of", "to the right of", "in front of", "behind" or "next to". Left and right are the robot's, "in front of" is closer to the robot base and "behind" is farther from it. One object and no relation is a pick, such as "Lift the blue cube". Two objects and a relation is a pick and place, such as "Put the green cube behind the red cube". With the Colab VLM, any wording works, and the pen and the can can be found too.
 
-Without `--auto`, P proposes the next step or move and X runs it, so you can read each decision before it happens. With `--auto` the session runs until the task is done, then waits for the next T. Q loads the next scene, and the same `--seed` gives the same scenes in the same order. To disturb a task, double-click an object in the viewer and Ctrl+drag it. A "[Plan Warning] ... clamped" line means the spot was out of reach and was pulled back inside, sometimes onto the other cube, so choose another relation or press Q.
+Without `--auto`, P proposes the next step or move and X runs it, so you can read each decision before it happens. With `--auto` the session runs until the task is done, then waits for the next T. Q loads the next scene, and the same `--seed` gives the same scenes in the same order. To disturb a task, double-click an object in the viewer and Ctrl+drag it. When the spot a task asks for is out of reach, the planner moves it to the nearest reachable point and prints a "[Plan Warning] ... clamped" line. If the object would overlap another object there, the session prints "Task refused" instead and the arm does not move, so choose another relation or press Q.
 
 ## Direction mode: setups C and D
 
@@ -203,7 +203,7 @@ python -m ddvla.evaluation.summarize --tag my-tag --per-episode    # reported ou
 python -m ddvla.evaluation.label_decisions --tag my-tag            # labelled decision set for scoring Laya
 ```
 
-The summary writes `results/summary.csv` and a booktabs table in `results/summary.tex` for the report. A success only counts when the simulator confirms the task was done: a picked object is in the gripper at least 25 mm up, and a placed object is released, upright, and on the requested side of the reference. `ddvla/evaluation/task_check.py` runs this check. Reported successes that fail this check show up as false successes.
+The summary writes `results/summary.csv` and a booktabs table in `results/summary.tex` for the report. A success only counts when the simulator confirms the task was done: a picked object is in the gripper at least 25 mm up, and a placed object is released, upright, and on the requested side of the reference. `ddvla/evaluation/task_check.py` runs this check. Reported successes that fail this check show up as false successes. A task refused because its spot is out of reach ends as `unreachable` before the arm moves. Like other episodes without an action, it stays out of the success rate, and the Refused column counts it.
 
 `label_decisions` labels every logged decision from simulator truth, using the jaw contacts, the servo angle and the object heights, and writes rows in Laya's `{state, questions, expected}` format. The same file scores zero-shot Laya, a fine-tuned checkpoint and the rule fallback. Normal runs give mostly "continue with the current step" decisions, so `--perturb 0.3` adds probe decisions for the rarer cases: it saves the whole simulator state, injects one fault such as a dropped object or jaws closed on nothing, logs one decision, and restores the state exactly. Probe decisions are never executed, so they do not change episodes or success rates.
 

@@ -14,7 +14,9 @@ Episode success rate = verified successes / attempted episodes, where an attempt
 at least one action. A success is verified when the live loop reported it AND the simulator's final
 state does what the instruction asked (evaluation/task_check.py: object lifted, or placed upright on
 the requested side). Reported successes that fail the check are counted as false successes.
-Episodes that end in reset, timeout, abandoned or interrupted count as failures.
+Episodes that end in reset, timeout, abandoned or interrupted count as failures. Tasks refused at planning
+because their placement spot is out of reach end as "unreachable" before any action, so like other episodes
+without an action they are not attempted; the Refused column counts them so they stay visible.
 """
 import argparse
 import csv
@@ -155,7 +157,9 @@ def summarize_group(runs: List[Tuple[Dict, List[Dict]]]) -> Dict[str, Any]:
                         ep[ev["action"]] += 1
 
     attempted = [e for e in episodes.values() if e["executions"] > 0]
-    for e in attempted:
+    refused = [e for e in episodes.values() if e["outcome"] == "unreachable"]
+    listed = [e for e in episodes.values() if e["executions"] > 0 or e["outcome"] == "unreachable"]
+    for e in listed:
         e["check"] = check_episode(e["instruction"] or "", e["plan"], e["final"] or e.get("last_truth"), e["rest"])
     claimed = [e for e in attempted if e["outcome"] == "success"]
     # A reported success whose final state could not be checked (no ground truth logged) still counts
@@ -201,6 +205,7 @@ def summarize_group(runs: List[Tuple[Dict, List[Dict]]]) -> Dict[str, Any]:
         "unchecked_successes": sum(1 for e in claimed if e["check"].get("ok") is None),
         "task_done_unclaimed": sum(1 for e in attempted if e["outcome"] != "success" and e["check"].get("ok")),
         "timeouts": sum(1 for e in attempted if e["outcome"] == "timeout"),
+        "unreachable": len(refused),
         "exec_per_success": mean([e["executions"] for e in succ]),
         "recover_per_ep": mean([e["recover"] for e in attempted]),
         "replan_per_ep": mean([e["replan"] for e in attempted]),
@@ -233,7 +238,7 @@ def summarize_group(runs: List[Tuple[Dict, List[Dict]]]) -> Dict[str, Any]:
         "final_label_acc": rate(sum(1 for d in labelled if d["final"] == d["label"]), len(labelled)),
         "_episodes": [{"run": k[0], "episode": k[1], "instruction": e["instruction"], "outcome": e["outcome"],
                        "check": e["check"]} for k, e in sorted(episodes.items(), key=lambda kv: (str(kv[0][0]), kv[0][1] or 0))
-                      if e in attempted],
+                      if e in listed],
     }
 
 
@@ -260,6 +265,7 @@ def success_cell(s: Dict[str, Any]) -> str:
 COMPACT_COLUMNS = [
     ("Success", success_cell),
     ("False success", lambda s: str(s["false_successes"]) if s["episodes"] else "-"),
+    ("Refused", lambda s: str(s["unreachable"])),
     ("Decisions/ep", lambda s: fmt_num(s["decisions_per_ep"], 1)),
     ("VLM calls/ep", lambda s: fmt_num(s["vlm_calls_per_ep"], 1)),
     ("Time/ep (s)", lambda s: fmt_num(s["ep_time_mean_s"], 0)),

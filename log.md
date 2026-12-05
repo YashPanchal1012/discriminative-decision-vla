@@ -953,6 +953,25 @@ The code lives in the `ddvla` package. The README has the layout and the command
 
 ---
 
+### Challenge 63: Placement Spots Out of Reach Gave False Successes
+- **Problem**: When the spot a task asked for lay outside the arm's reach, `compute_place_xy` moved it to the nearest reachable point and carried on. Challenges 60 and 62 left this open. On Dec 2 it gave a false success with Qwen3-VL-8B in setup C. "Place the yellow pen behind the blue cube" was reported done, but the spot had been pulled 73 mm back into reach, 35 mm from the blue cube's center, and the simulator check found the pen 71 mm to the side of the cube. Separately, the runs and Laya predictions behind the Challenge 59 and 60 numbers existed only in a temporary folder from an earlier session, which a cleanup could delete.
+- **Root Cause**: The reach region is a sector around the base. A spot behind an object near the far edge, or in front of one near the base, falls outside it, and the nearest reachable point lies on the line back toward that object. The clamp keeps the spot on the requested side but uses up the 25 mm gap, and a longer clamp puts the object on top of the reference. Across 216 logged episodes in 42 distinct runs, the 42 clamped spots that still left a gap passed the simulator check 32 times, about as often as spots that needed no clamp, 100 of 128. The 46 that overlapped another object passed 6 times, failed 31 times, and were reported as successes the check rejected 9 times.
+- **Fix Applied**:
+  - `ddvla/planning/plan.py`: when the nearest reachable spot would overlap another object, meaning the centers are closer than the two catalog half extents, `compute_place_xy` raises `UnreachablePlacement`, a `PlanError`, instead of clamping. Shorter clamps go ahead with the warning as before. The overlap test uses the same sizes that space the spot, so the pen still counts as 121 mm long in every direction.
+  - `ddvla/runtime/session.py`: a refused task prints "Task refused" and ends the episode as `unreachable` before the arm moves, in interactive sessions too, since a new VLM answer would not change the geometry. Direction mode inherits this, and `results_log.py` accepts the new outcome.
+  - `ddvla/evaluation/summarize.py`: a Refused column counts these episodes and `--per-episode` lists them. Like any episode without an action, they stay out of the success rate.
+  - `label_decisions.py` and `label_moves.py` rebuild plans with `refuse_unreachable=False`, so runs logged before this change relabel exactly as they ran.
+  - Evidence: the offline runs of Challenges 59 and 60, the 174 and 521 labelled real states, every checkpoint's predictions and logs, and the Challenge 62 labels now live under `results/`, and `results/README.md` maps each folder to its log entry. In the copied run files, the temporary folder's path, which held the Windows user name, now reads `<tmp>/`. Every other byte is unchanged.
+  - Tests: the refusal and the plain clamp in `tests/test_plan.py`, and refused episodes in `summarize` in `tests/test_task_check.py`. All 86 tests pass.
+- **Results**:
+  - Replayed through the new check, the Dec 2 plan is refused: "the spot behind the blue cube is 73 mm outside the arm's reach, and the nearest reachable spot would overlap the blue cube".
+  - Of the 216 logged episodes, 31 were false successes. Refusing the 46 overlapping spots would have stopped 9 of them, at the cost of 6 verified successes.
+  - The 18 offline tasks of Challenge 60, rerun with the mock VLM in setups A and D: both refused the same 3 tasks, whose spots were 31 to 44 mm out of reach, and the other 30 episodes ended exactly as in Challenge 60. Both setups passed 15 of 15 attempted tasks. Before, A had failed all 3 refused tasks, and D had failed 2 and succeeded once.
+  - Re-scoring the saved copies reproduced the Challenge 59 and 60 numbers, with two exceptions. The 35 of 180 zero-shot figure in Challenge 59 has no saved output, and the fresh retrain's 89.0% in Challenge 60 is the fine-tuning tool's own evaluation, while `score_laya` counts 88.8% on the same rows. The fine-tuning logs also record untrained Laya on each round's test rows: 19.8%, 22.3% and 23.8%.
+- **Still open**: the 30 mm tolerance of the placement checkpoint from Challenge 62, step mode's APPROACH after an empty grasp, and a pen size that ignores the pen's yaw. Also seen on Dec 2: the reset key was pressed while a direction-mode decision was pending, the decision ran after the reset, and it raised an AttributeError at `direction_session.py` line 313, because the reset had cleared the goal tracker. The automatic reset between episodes waits until no query is pending, so only a reset by hand can cause this.
+
+---
+
 ## 3. Summary of Created & Modified Files
 
 Rows before Challenge 58 name files at their old paths. Challenge 58 moved the code into the `ddvla` package:
@@ -974,6 +993,11 @@ Rows before Challenge 58 name files at their old paths. Challenge 58 moved the c
 
 | File | Status | Description |
 |---|---|---|
+| `ddvla/planning/plan.py`, `ddvla/runtime/session.py`, `ddvla/evaluation/results_log.py` | **Modified** | Ch. 63: a spot whose nearest reachable point overlaps another object refuses the task, and the episode ends as `unreachable`. |
+| `ddvla/evaluation/summarize.py`, `label_decisions.py`, `label_moves.py` | **Modified** | Ch. 63: a Refused column, and labelling rebuilds older plans with their clamped spots. |
+| `tests/test_plan.py`, `tests/test_task_check.py`, `tests/test_oracle.py` | **Modified** | Ch. 63: tests for the refusal, the plain clamp and refused episodes, with oracle fixtures that rebuild plans the way the labeller does. |
+| `results/offline/`, `results/eval/laya/`, `results/eval/ch62/`, `results/README.md` | **Added** | Ch. 63: the runs and labelled rows behind Challenges 59, 60 and 62, saved from temporary folders, with an index. |
+| `README.md` | **Modified** | Ch. 63: refused tasks in the session tips and the results section. |
 | `colab/vlm_server.py`, `vlm_server.ipynb`, `launch_vlm.py`, `run_server.sh` | **Modified** | Ch. 62: a refused tunnel is logged and retried; child output is read as UTF-8; the server log is unbuffered. |
 | `colab/`, `ddvla/vlm/remote.py` | **Modified** | Ch. 62: default VLM back to Qwen3-VL-8B; flash-linear-attention installed only for Qwen3.5. |
 | `results/runs/20261129_*_smoke-A`, `_smoke-C`, `_smoke-D` | **Added** | Ch. 62: the first Qwen3.5-9B runs on Colab, in step mode and setups C and D, tagged `smoke`. |
