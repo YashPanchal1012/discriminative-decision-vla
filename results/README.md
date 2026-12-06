@@ -19,7 +19,24 @@ Scoring writes `summary.csv` and `summary.tex` into the folder it reads.
 | `eval/laya/` | Labelled real states and the predictions of every Laya checkpoint | yes, except `logs/` |
 | `eval/ch62/` | Labels from the Challenge 62 smoke runs in `runs/20261129_*` | yes |
 | `train/` | Synthetic training and test rows | no |
-| `summary.csv`, `summary.tex` | The last `summarize` over `runs/` | yes |
+| `summary.csv`, `summary.tex` | The last `summarize` over `runs/`, now the comparison of Challenge 64 | yes |
+
+## Live comparison of the four setups
+
+The runs tagged `compare` in `runs/` are the Dec 6 comparison of log.md Challenge 64. Setups A, B, C and D each ran the first 20 scenes of the Challenge 56 benchmark, seed 2000, against Qwen3-VL-8B on one L4, one setup at a time. Every setup refused the same 5 placements, so each attempted the same 15 tasks, and the numbers per episode are over those 15. `summary.csv` and `summary.tex` hold the full table:
+
+```bash
+python -m ddvla.evaluation.summarize --tag compare --group-by setup
+```
+
+| Setup | Decider | Verified | Decisions/ep | VLM calls/ep | Time/ep | Decider = rule |
+|---|---|---|---|---|---|---|
+| A, step mode | the rule, picking plan steps | 15 of 15 | 6.5 | 13.0 | 109 s | - |
+| B | the VLM, picking moves | 3 of 15 | 23.5 | 29.5 | 71 s | 20% |
+| C | Laya, picking moves | 15 of 15 | 12.5 | 6.5 | 38 s | 99% |
+| D | the rule, picking moves | 15 of 15 | 12.3 | 6.5 | 37 s | - |
+
+Setup B answered every move with a valid option name, but it never chose OPEN and rarely said DONE, so it finished 8 tasks by the simulator check and reported 3. `runs/20261206_123705_smoke-B` is the two-scene setup B check that ran before these runs. Setup B was called setup E when these runs were made, so its two run folders, run names, tags, snapshot paths and the `setup` field in `run.json` were relabelled afterwards. Nothing else in them changed.
 
 ## Offline comparisons
 

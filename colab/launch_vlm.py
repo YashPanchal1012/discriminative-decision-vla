@@ -10,6 +10,9 @@ One command to start the VLM server (colab/vlm_server.py) on a Google Colab Pro 
   python colab/launch_vlm.py --stop       # end the session so it stops using compute units
 
 HF_TOKEN, if set in the environment or the repo's .env, is passed to the VM for faster Hugging Face downloads.
+--no-hf-token leaves it out, and the VM downloads the public weights without one.
+
+Remote commands go over `colab ssh`. When Colab refuses ssh, they run as short `colab exec` cells instead.
 """
 
 import sys
@@ -31,13 +34,14 @@ REMOTE_ENDPOINT_FILE = "/content/vlm_endpoint.txt"
 
 LOCAL_RUN_SCRIPT = os.path.join(os.path.dirname(__file__), "run_server.sh")
 REMOTE_RUN_SCRIPT = "/content/run_server.sh"
+REMOTE_RUN_LOG = "/content/run_server.log"   # run_server.sh's output when it is started without ssh
 REMOTE_ENV_FILE = "/content/vlm_env.sh"   # sourced by run_server.sh: VLM_MODEL_ID and HF_TOKEN
 REPO_ENV_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".env")
 
 DEFAULT_MODEL = "Qwen/Qwen3-VL-8B-Instruct"   # back from Qwen3.5-9B after its first Colab run (log.md Ch. 62)
 
 # Colab reclaims a runtime once its Jupyter kernel has been idle for roughly 15-40 minutes. The server
-# runs as a plain process started over ssh, and neither ssh nor tunnel traffic counts as kernel activity.
+# runs as a plain detached process, and neither ssh nor tunnel traffic counts as kernel activity.
 # Each heartbeat below is a short cell run through `colab exec`, which does count. They come from a loop in
 # the launcher's own terminal rather than from one long detached cell: on 2026-11-25 that detached
 # `colab exec` stopped after its first beat with nothing on screen, and the VM was reclaimed 22 minutes
@@ -92,6 +96,54 @@ def run_cmd(cmd, check=True, capture=True, timeout=30):
     return res.stdout.strip() if capture and res.stdout else ""
 
 
+# On 2026-12-06 Colab refused every `colab ssh` with HTTP 403 ("the runtime-proxy token may lack permission")
+# while `colab exec` kept working, and the launch stopped at step 3 (log.md Ch. 64). So ssh is tried once per run,
+# and when it does not answer, remote commands run as short kernel cells instead.
+_ssh_ok = None
+
+
+def ssh_works() -> bool:
+    global _ssh_ok
+    if _ssh_ok is None:
+        _ssh_ok = "__SSH_OK__" in run_cmd(f"colab ssh -s {SESSION_NAME} -- echo __SSH_OK__", check=False, timeout=60)
+        if not _ssh_ok:
+            print("[Colab Manager] `colab ssh` did not reach the VM; running remote commands through `colab exec`.")
+    return _ssh_ok
+
+
+def run_cell(code: str, timeout: int = 90) -> str:
+    """Runs Python code on the kernel as one `colab exec` cell and returns what it printed."""
+    fd, path = tempfile.mkstemp(suffix=".py")
+    try:
+        with os.fdopen(fd, "w", newline="\n") as f:
+            f.write(code)
+        return run_cmd(f'colab exec -s {SESSION_NAME} -f "{path}" --timeout {timeout}', check=False,
+                       timeout=timeout + 60)
+    finally:
+        os.remove(path)
+
+
+def remote(command: str, timeout: int = 60) -> str:
+    """Output of a shell command on the VM, over ssh when it answers and through a kernel cell otherwise."""
+    if ssh_works():
+        return run_cmd(f'colab ssh -s {SESSION_NAME} -- "{command}"', check=False, timeout=timeout)
+    return run_cell("import subprocess\n"
+                    f"r = subprocess.run({command!r}, shell=True, capture_output=True, text=True, errors='replace')\n"
+                    "print(r.stdout + r.stderr, end='')\n", timeout)
+
+
+def start_runner_without_ssh():
+    """Starts run_server.sh in its own session from a kernel cell, so it outlives the cell, and returns at once.
+    A cell that waited for the package installs could outlast exec's timeout. The launcher's poll watches it.
+    The old endpoint file goes first, so the poll cannot read the URL of the server being replaced."""
+    run_cell("import os, subprocess\n"
+             f"if os.path.exists('{REMOTE_ENDPOINT_FILE}'):\n"
+             f"    os.remove('{REMOTE_ENDPOINT_FILE}')\n"
+             f"log = open('{REMOTE_RUN_LOG}', 'w')\n"
+             f"subprocess.Popen(['bash', '{REMOTE_RUN_SCRIPT}'], stdout=log, stderr=subprocess.STDOUT,\n"
+             "                 stdin=subprocess.DEVNULL, start_new_session=True)\n")
+
+
 def is_session_active():
     out = run_cmd("colab sessions", check=False)
     return SESSION_NAME in out
@@ -108,8 +160,7 @@ def get_status():
         print(f"[Colab Manager] No active session named '{SESSION_NAME}'.")
         return
     print(f"[Colab Manager] Session '{SESSION_NAME}' is active. Querying GPU...")
-    out = run_cmd(f"colab ssh -s {SESSION_NAME} -- nvidia-smi", check=False)
-    print(out)
+    print(remote("nvidia-smi"))
 
 
 def heartbeat() -> str:
@@ -150,8 +201,7 @@ def keepalive_loop():
             elif state == "dead":
                 print(f"[keep-alive {stamp}] The VM is up but vlm_server.py is not running. Last lines of "
                       f"{REMOTE_LOG_FILE}:\n")
-                print(run_cmd(f"colab ssh -s {SESSION_NAME} -- tail -n 30 {REMOTE_LOG_FILE}", check=False, timeout=60)
-                      or "(could not read the log)")
+                print(remote(f"tail -n 30 {REMOTE_LOG_FILE}") or "(could not read the log)")
                 print("\nRelaunch with the same command to restart the server. Stop the session if you are done.")
                 return
             else:
@@ -180,10 +230,11 @@ def read_hf_token() -> str:
     return ""
 
 
-def upload_env(model: str, fast_kernels: bool = True):
+def upload_env(model: str, fast_kernels: bool = True, hf_token: bool = True):
     """Writes VLM_MODEL_ID, VLM_FAST_KERNELS and HF_TOKEN (when set) to the VM through a local temp file that
-    is deleted right after upload, so the token never appears on a command line or in the repo."""
-    token = read_hf_token()
+    is deleted right after upload, so the token never appears on a command line or in the repo. With
+    hf_token=False the token is neither read nor sent."""
+    token = read_hf_token() if hf_token else ""
     fd, path = tempfile.mkstemp(suffix=".sh")
     try:
         with os.fdopen(fd, "w", newline="\n") as f:
@@ -194,11 +245,11 @@ def upload_env(model: str, fast_kernels: bool = True):
         run_cmd(f'colab upload "{path}" {REMOTE_ENV_FILE} -s {SESSION_NAME}', timeout=180)
     finally:
         os.remove(path)
-    run_cmd(f"colab ssh -s {SESSION_NAME} -- chmod 600 {REMOTE_ENV_FILE}", check=False, timeout=60)
+    remote(f"chmod 600 {REMOTE_ENV_FILE}")
 
 
 def launch(gpu: str = "L4", high_mem: bool = False, model: str = DEFAULT_MODEL, keepalive: bool = True,
-           fast_kernels: bool = True):
+           fast_kernels: bool = True, hf_token: bool = True):
     print("=" * 65)
     print(f"  Colab VLM Foundation Server Manager ({SESSION_NAME})")
     print(f"  Models: {model} + SAM 2.1 (facebook/sam2.1-hiera-large)")
@@ -221,30 +272,36 @@ def launch(gpu: str = "L4", high_mem: bool = False, model: str = DEFAULT_MODEL, 
     print(f"[Step 2/4] Uploading server files to Colab VM...")
     run_cmd(f'colab upload "{LOCAL_SERVER_SCRIPT}" {REMOTE_SERVER_SCRIPT} -s {SESSION_NAME}', timeout=180)
     run_cmd(f'colab upload "{LOCAL_RUN_SCRIPT}" {REMOTE_RUN_SCRIPT} -s {SESSION_NAME}', timeout=180)
-    upload_env(model, fast_kernels)
+    upload_env(model, fast_kernels, hf_token)
     time.sleep(2.0)
 
     # 3. Launch runner script on remote node. It pip-installs and may fetch cloudflared before
     # spawning the server, which takes minutes, so stream its output instead of capturing it.
     print(f"[Step 3/4] Launching {model} + SAM 2 and Cloudflare tunnel on remote node...")
-    run_cmd(f"colab ssh -s {SESSION_NAME} -- bash {REMOTE_RUN_SCRIPT}", capture=False, timeout=900)
+    if ssh_works():
+        run_cmd(f"colab ssh -s {SESSION_NAME} -- bash {REMOTE_RUN_SCRIPT}", capture=False, timeout=900)
+    else:
+        start_runner_without_ssh()
+        print(f"  run_server.sh started from a kernel cell; its output goes to {REMOTE_RUN_LOG} on the VM.")
     heartbeat()
     last_beat = time.time()
 
     # 4. Retrieve tunnel URL
     print(f"[Step 4/4] Waiting for public Cloudflare tunnel endpoint...")
     tunnel_url = None
-    # Each poll also reports whether the server process is alive, so a crash ends the wait at once.
-    # "[v]lm" keeps pgrep from matching the remote shell running this very command line.
+    # Each poll also reports whether the server process is alive, so a crash ends the wait at once. Without ssh,
+    # run_server.sh may still be installing packages, which counts as starting, not dead.
+    # "[v]lm" and "[r]un" keep pgrep from matching the remote shell running this very command line.
     poll_cmd = (
-        f'colab ssh -s {SESSION_NAME} -- "cat {REMOTE_ENDPOINT_FILE} 2>/dev/null; '
-        f'pgrep -f [v]lm_server.py > /dev/null && echo __ALIVE__ || echo __DEAD__"'
+        f"cat {REMOTE_ENDPOINT_FILE} 2>/dev/null; "
+        f"if pgrep -f [v]lm_server.py > /dev/null; then echo __ALIVE__; "
+        f"elif pgrep -f [r]un_server.sh > /dev/null; then echo __STARTING__; else echo __DEAD__; fi"
     )
     server_died = False
     # A model not yet on this VM downloads 10 to 20 GB before the tunnel opens, so allow ~20 minutes
     for attempt in range(120):
         time.sleep(4.0)
-        out = run_cmd(poll_cmd, check=False, timeout=45)
+        out = remote(poll_cmd, timeout=45)
         match = re.search(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com", out)
         if match:
             tunnel_url = match.group(0)
@@ -259,8 +316,8 @@ def launch(gpu: str = "L4", high_mem: bool = False, model: str = DEFAULT_MODEL, 
 
     if not tunnel_url:
         reason = "The server process exited." if server_died else "Timed out waiting for the tunnel URL."
-        print(f"\n[Error] {reason} Last lines of {REMOTE_LOG_FILE}:\n")
-        print(run_cmd(f"colab ssh -s {SESSION_NAME} -- tail -n 40 {REMOTE_LOG_FILE}", check=False, timeout=45)
+        print(f"\n[Error] {reason} Last lines of {REMOTE_LOG_FILE}, after {REMOTE_RUN_LOG} if it exists:\n")
+        print(remote(f"tail -n 15 {REMOTE_RUN_LOG} 2>/dev/null; tail -n 40 {REMOTE_LOG_FILE}", timeout=45)
               or "(could not read the log)")
         return
 
@@ -293,6 +350,8 @@ if __name__ == "__main__":
                         help="Return after launch instead of keeping the VM alive from this terminal")
     parser.add_argument("--no-fast-kernels", action="store_true",
                         help="Qwen3.5 only: skip flash-linear-attention and use the slower PyTorch path")
+    parser.add_argument("--no-hf-token", action="store_true",
+                        help="Do not read HF_TOKEN or send it to the VM; the public weights download without it")
     args = parser.parse_args()
     # Redirected output on Windows is cp1252, so a log line with a tqdm bar must not crash the keep-alive loop
     for stream in (sys.stdout, sys.stderr):
@@ -310,4 +369,4 @@ if __name__ == "__main__":
             print(f"[Colab Manager] No active session named '{SESSION_NAME}'.")
     else:
         launch(args.gpu, args.high_mem, args.model, keepalive=not args.no_keepalive,
-               fast_kernels=not args.no_fast_kernels)
+               fast_kernels=not args.no_fast_kernels, hf_token=not args.no_hf_token)

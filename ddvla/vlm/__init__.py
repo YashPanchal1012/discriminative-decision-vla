@@ -1,4 +1,4 @@
-"""System 2: the vision-language model (task planning, per-step perception, object grounding)."""
+"""System 2: the vision-language model (task planning, per-step perception, object grounding, setup B's moves)."""
 from collections import Counter
 from typing import Optional
 
@@ -27,6 +27,10 @@ class CountingVLM:
     def perceive(self, *args, **kwargs):
         self.calls["perceive"] += 1
         return self.inner.perceive(*args, **kwargs)
+
+    def choose_move(self, *args, **kwargs):
+        self.calls["move"] += 1
+        return self.inner.choose_move(*args, **kwargs)
 
     def ground(self, *args, **kwargs):
         self.calls["ground"] += 1

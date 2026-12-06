@@ -24,7 +24,7 @@ telemetry guard                     checks the choice against gripper height, ja
 SO-101 controller                   runs the step with inverse kinematics and smooth joint trajectories at 20 Hz
 ```
 
-A pick expands to APPROACH, DESCEND, GRASP and LIFT. A place expands to TRANSPORT, LOWER and RELEASE. Every plan ends with DONE. We call this setup step mode, or setup A. Direction mode, setups C and D below, gives the decision layer more of the work: the VLM plans and finds the objects once, and the decider picks one small move at a time. Only camera images and robot telemetry drive the arm. Simulator object positions are logged for scoring and labelling, and never reach the pipeline.
+A pick expands to APPROACH, DESCEND, GRASP and LIFT. A place expands to TRANSPORT, LOWER and RELEASE. Every plan ends with DONE. We call this setup step mode, or setup A. Direction mode, setups C and D below, gives the decision layer more of the work: the VLM plans and finds the objects once, and the decider picks one small move at a time. Setup B runs the same loop with the VLM picking every move, the way a VLA would, as the baseline. Only camera images and robot telemetry drive the arm. Simulator object positions are logged for scoring and labelling, and never reach the pipeline.
 
 `log.md` records every problem we hit along the way, what caused it, and what fixed it.
 
@@ -84,9 +84,11 @@ python colab/launch_vlm.py --stop       # always stop the session afterwards
 
 Keep that terminal open. It sends a heartbeat every four minutes, which stops Colab from reclaiming an idle VM, as log.md Challenge 55 explains.
 
+When Colab refuses `colab ssh`, the launcher runs its remote commands as short `colab exec` cells instead, and the server's start-up output goes to `/content/run_server.log` on the VM rather than the terminal. When no L4 is free, `colab new` answers "Service Unavailable", and trying again a few minutes later is the only fix. Both happened on Dec 6, as log.md Challenge 64 describes.
+
 From the browser: open `colab/vlm_server.ipynb` in Colab, choose an L4 runtime, run all cells, and keep the tab open.
 
-Either way, the server prints a `trycloudflare.com` URL. Put it in `.env` as `VLM_URL=...`. The first start downloads about 18 GB of weights. Cloudflare sometimes refuses a new tunnel from a Colab VM. The server then logs the refusal and tries again for about 11 minutes, which is usually enough.
+Either way, the server prints a `trycloudflare.com` URL. Put it in `.env` as `VLM_URL=...`. The first start downloads about 18 GB of weights. The launcher passes `HF_TOKEN` from the environment or `.env` to the VM for faster downloads, and `--no-hf-token` leaves it out, since the weights are public. Cloudflare sometimes refuses a new tunnel from a Colab VM. The server then logs the refusal and tries again for about 11 minutes, which is usually enough.
 
 The server runs Qwen3-VL-8B with SAM 2 for object masks, and checks the model with one short generation at start-up.
 
@@ -135,9 +137,10 @@ Unattended runs freeze the physics while a VLM query is pending, so the decision
 Start a session with the viewer, click the terminal, press T and type a task.
 
 ```bash
+python -m ddvla.run --decider rules --vlm mock --perception hsv --seed 7                                                       # setup A
+python -m ddvla.run --mode direction --decider vlm --vlm mock --perception hsv --seed 7                                        # setup B, offline the same moves as setup D
 python -m ddvla.run --mode direction --laya_checkpoint yashpanchal1012/so101-laya-moves --vlm mock --perception hsv --seed 7   # setup C
 python -m ddvla.run --mode direction --decider rules --vlm mock --perception hsv --seed 7                                      # setup D
-python -m ddvla.run --decider rules --vlm mock --perception hsv --seed 7                                                       # setup A
 ```
 
 Offline, the mock VLM reads the task from the words themselves. Name the objects as "red cube", "green cube" or "blue cube", and the relation as "to the left of", "to the right of", "in front of", "behind" or "next to". Left and right are the robot's, "in front of" is closer to the robot base and "behind" is farther from it. One object and no relation is a pick, such as "Lift the blue cube". Two objects and a relation is a pick and place, such as "Put the green cube behind the red cube". With the Colab VLM, any wording works, and the pen and the can can be found too.
@@ -187,7 +190,23 @@ python -m ddvla.evaluation.score_laya results/eval/moves.jsonl --checkpoint yash
 
 On the 8 GB laptop GPU, run at most two setup C sessions at once. Five at once crashed the NVIDIA driver and Windows with it, as log.md Challenge 60 notes.
 
-Compare the setups on the same seeds with `python -m ddvla.evaluation.summarize --tag my-tag --group-by setup`. The table reports simulator-checked success, decisions, VLM calls and time per episode, how often Laya's choice was accepted and matched the rule, and Laya's latency.
+Compare the setups on the same seeds with `python -m ddvla.evaluation.summarize --tag my-tag --group-by setup`. The table reports simulator-checked success, decisions, VLM calls and time per episode, how often Laya's choice was accepted, how often the decider's choice matched the rule, Laya's latency, and how long each decision waited for the VLM.
+
+## Setup B: the VLM picks every move
+
+Setup B is the baseline for the question this project started from: what happens when the big model makes every decision, the way a VLA does? It is direction mode with the VLM as the decider.
+
+```bash
+python -m ddvla.run --auto --mode direction --decider vlm    # setup B: the VLM picks each move
+```
+
+Before every move, the VLM gets the same text record and the same nine options that Laya reads in setup C, plus the side and overhead camera images. It answers with an option name and nothing else, so a move costs one short generation instead of a full description of the scene. Planning, grounding, the checkpoints, the DONE guard and the move geometry are the same as in setups C and D, so the only difference from setup C is which model picks the move. The prompt is `move_choice_prompt` in `ddvla/vlm/prompts.py`.
+
+An answer counts as a move when it is exactly one option name, or when a longer answer names exactly one option in capitals. Anything else is logged with its raw text and counts as no move, and three moves in a row that change nothing end the episode, as in setups C and D. The rule never fills in for the VLM, because that would quietly turn setup B into setup D. A request that gets no answer at all is a server or tunnel problem rather than a wrong move, so it is retried like a failed perception query in step mode.
+
+Offline, `--vlm mock` answers with the rule's move, so a mock run of setup B makes exactly the moves of setup D and only tests the loop. In the `summarize` table, setup B fills the "Decider = rule" column with the VLM's agreement with the rule, "VLM wait p50" with the median time a move waited for the VLM, and "Invalid answers" with the share of its answers that were not a move.
+
+On Dec 6 all four setups ran the same 20 scenes with Qwen3-VL-8B, as log.md Challenge 64 describes. Each refused the same 5 placements. Setups A, C and D verified all 15 attempted tasks, and setup B verified 3. Every answer setup B got was a valid option name, but only 20% matched the rule. It never chose OPEN, so no placement could finish, and it rarely said DONE once a task was done. It also needed 29.5 VLM calls per episode, against 6.5 for setups C and D and 13.0 for step mode. `results/README.md` has the full table.
 
 ## Results and evaluation
 

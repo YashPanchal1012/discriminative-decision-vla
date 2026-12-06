@@ -3,7 +3,7 @@ HTTP client for the VLM server in colab/vlm_server.py, which runs on a Colab GPU
 (or locally for testing).
 
   GET  /health    model id, GPU memory, ready or loading
-  POST /generate  images + prompt -> text (task planning and scene perception)
+  POST /generate  images + prompt -> text (task planning, scene perception, setup B's moves)
   POST /ground    overhead image + object description -> box and SAM 2 mask
 """
 import base64

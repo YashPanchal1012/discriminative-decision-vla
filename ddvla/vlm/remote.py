@@ -2,17 +2,20 @@
 System 2: the VLM served from colab/vlm_server.py (default model Qwen/Qwen3-VL-8B-Instruct).
 
   plan_task()  once per task, and again on REPLAN: instruction + both views -> PICK / PLACE skills
-  perceive()   in step mode, every decision cycle: what the cameras show about the current step's object.
-               It never chooses the next action; the decision layer does.
-  ground()     overhead view + object description -> box and mask (used by perception/grounding.py)
+  perceive()     in step mode, every decision cycle: what the cameras show about the current step's object.
+                 It never chooses the next action; the decision layer does.
+  choose_move()  setup B only, before every move in direction mode: both views + the move question -> the
+                 raw answer, parsed by the caller. Here the VLM is the decision layer, as in a VLA.
+  ground()       overhead view + object description -> box and mask (used by perception/grounding.py)
 """
+import time
 from typing import Any, Dict, List, Optional
 
 from PIL import Image
 
 from .client import VLMClient
 from .parsing import extract_json
-from .prompts import IMAGE_LABELS, perception_prompt, planning_prompt
+from .prompts import IMAGE_LABELS, MOVE_CHOICE_MAX_NEW_TOKENS, perception_prompt, planning_prompt
 
 
 class RemoteVLM:
@@ -55,6 +58,22 @@ class RemoteVLM:
         if data.get("visual_state"):
             data["visual_state"]["focus_object"] = focus_object
         return data
+
+    def choose_move(self, img_side: Image.Image, img_top: Image.Image, prompt: str,
+                    hint: Optional[str] = None) -> Dict[str, Any]:
+        """
+        {"ok", "text", "latency_s", "server_ms"}. ok is False only when the request failed, which is a server or
+        tunnel problem rather than an answer. `hint` is for MockVLM and never sent. latency_s is the whole round
+        trip the decision waited for; server_ms is the server's own time for the generation.
+        """
+        t0 = time.time()
+        res = self.client.generate([img_side, img_top], prompt, image_labels=IMAGE_LABELS,
+                                   max_new_tokens=MOVE_CHOICE_MAX_NEW_TOKENS)
+        latency_s = round(time.time() - t0, 3)
+        if not res or not res.get("success"):
+            return {"ok": False, "text": "", "latency_s": latency_s, "error": "no answer from the VLM server"}
+        return {"ok": True, "text": res.get("text") or "", "latency_s": latency_s,
+                "server_ms": res.get("inference_time_ms")}
 
     def ground(self, image: Any, description: str) -> Optional[Dict[str, Any]]:
         return self.client.ground(image, description)

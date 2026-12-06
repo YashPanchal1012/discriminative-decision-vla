@@ -5,6 +5,7 @@ Command line for a live session:  python -m ddvla.run --help
   python -m ddvla.run --auto --decider rules                   # step mode, rule fallback only
   python -m ddvla.run --auto --mode direction                  # setup C: VLM once, Laya picks each move
   python -m ddvla.run --auto --mode direction --decider rules  # setup D: VLM once, the rule picks each move
+  python -m ddvla.run --auto --mode direction --decider vlm    # setup B: the VLM picks every move
   python -m ddvla.run --vlm mock --auto --episodes 3 --seed 0 --headless   # offline, no GPU needed
 """
 import argparse
@@ -37,15 +38,16 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("--mode", choices=["step", "direction"], default="step",
                    help="step: the VLM perceives every cycle and the decider picks a plan step (setup A); "
                         "direction: the VLM plans and grounds once and the decider picks one small move at a "
-                        "time (setups C and D, decision/direction.py)")
+                        "time (setups B, C and D, decision/direction.py)")
     g.add_argument("--vlm", choices=["remote", "mock", "none"], default="remote",
                    help="remote: the server in colab/ (default); mock: offline stand-in for testing; "
                         "none: teleoperation only")
     g.add_argument("--vlm_url", default=os.environ.get("VLM_URL") or os.environ.get("COLAB_VLM_URL"),
                    help="VLM server URL printed by colab/launch_vlm.py (default: VLM_URL from .env)")
-    g.add_argument("--decider", choices=["laya", "rules"], default="laya",
+    g.add_argument("--decider", choices=["laya", "rules", "vlm"], default="laya",
                    help="laya: Laya chooses (step mode falls back to the rule when Laya is unsure); "
-                        "rules: the rule decides every cycle")
+                        "rules: the rule decides every cycle; vlm: direction mode only, the VLM picks every move "
+                        "from both views and the record Laya reads (setup B)")
     g.add_argument("--laya_checkpoint", default=None,
                    help="Fine-tuned Laya checkpoint: a local directory or a Hugging Face repo id, e.g. "
                         "yashpanchal1012/so101-laya-moves for setup C (default: the published zero-shot model)")
@@ -114,6 +116,11 @@ def parse_args(argv=None) -> argparse.Namespace:
     if args.vlm == "remote" and not args.vlm_url:
         parser.error("no VLM server URL: pass --vlm_url, set VLM_URL in .env, or use --vlm mock to test offline")
 
+    if args.decider == "vlm" and args.mode != "direction":
+        parser.error("--decider vlm is setup B and needs --mode direction; in step mode the VLM already looks "
+                     "before every step")
+    if args.decider == "vlm" and args.vlm == "none":
+        parser.error("--decider vlm needs a VLM: use --vlm remote, or --vlm mock to test offline")
     if args.mode == "direction" and args.perturb > 0:
         parser.error("--perturb probes are for step mode; direction mode uses --explore")
     if args.mode == "step" and args.explore > 0:

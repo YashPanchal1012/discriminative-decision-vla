@@ -1,12 +1,19 @@
 """
-Direction mode, setups C and D (decision/direction.py): plan and ground once with the VLM, then one small move
-per decision.
+Direction mode, setups B, C and D (decision/direction.py): plan and ground once with the VLM, then one small
+move per decision.
 
+  setup B  --mode direction --decider vlm     the VLM picks every move from the same record and options as
+                                              Laya, plus both camera views, like a VLA would
   setup C  --mode direction --decider laya    Laya reads the move record and picks one of nine moves
   setup D  --mode direction --decider rules   the hand-written rule picks the move from the same MoveState
 
+In setup B an answer that is not one of the nine moves is logged and counts as no move. It is never replaced by
+the rule's move, which would quietly turn setup B into setup D. A request that gets no answer at all is a server
+or tunnel problem, so it is retried like a failed perception query in step mode.
+
 Each episode, the VLM plans once and the objects are grounded with the arm parked, exactly as in step mode.
-After that the VLM is used only at checkpoints, each of which parks the arm and grounds one object again:
+After that, apart from the move questions of setup B, the VLM is used only at checkpoints, each of which parks
+the arm and grounds one object again:
 
   placement     after OPEN releases the object, to check that it landed at the spot
   missed grasp  after OPEN reopens jaws that closed on nothing, since the object may have been pushed
@@ -25,11 +32,17 @@ import numpy as np
 
 from ..catalog import color_of, display
 from ..config import CONFIG
-from ..decision.direction import (MOVES, OPTIONS, GoalTracker, MoveState, build_move_questions, jaw_state,
-                                  low_and_travel_z, move_record, move_target, needs_preshape, rule)
+from ..decision.direction import (MOVES, OPTIONS, QUESTION_INSTRUCTIONS, GoalTracker, MoveState,
+                                  build_move_questions, jaw_state, low_and_travel_z, move_record, move_target,
+                                  needs_preshape, rule)
 from ..evaluation.oracle import skill_spans
 from ..sim.scene import render
-from .session import Session
+from ..vlm.mock import MockVLM
+from ..vlm.parsing import parse_move_choice
+from ..vlm.prompts import move_choice_prompt
+from .session import Session, repo_relative
+
+SETUPS = {"vlm": "B", "laya": "C", "rules": "D"}   # --decider in direction mode -> setup letter
 
 IDLE_MM = 2.0   # a move shorter than this, or a jaw action that changes nothing, did nothing
 MAX_IDLE = 3    # unattended runs end the episode after this many idle actions in a row
@@ -48,8 +61,12 @@ class DirectionSession(Session):
     def run_meta(self) -> Dict[str, Any]:
         meta = super().run_meta()
         meta["mode"] = "direction"
-        meta["setup"] = "C" if self.laya is not None else "D"
+        meta["setup"] = SETUPS[self.args.decider]   # setup C always has Laya: without it the session stops
         meta["explore"] = self.args.explore
+        if self.args.decider == "vlm":
+            # The VLM is the decision layer here, so summarize --group-by decision names it instead of "rules-only"
+            meta["decision"].update(active=True, model=self.vlm.model_id if self.vlm else None,
+                                    confidence_threshold=None)
         return meta
 
     # ------------------------------------------------------------------
@@ -202,20 +219,45 @@ class DirectionSession(Session):
             "ground_truth": self.sim_truth(),
             "rule_choice": rule(state),
         }
-        laya, questions = self.laya, build_move_questions()
+        laya, questions, vlm = self.laya, build_move_questions(), self.vlm
+        vlm_decides = args.decider == "vlm"
+        if vlm_decides:
+            # Setup B: both views are rendered here in the loop's thread. Unattended runs then freeze the physics
+            # until the answer comes back, so the move acts on the scene the VLM saw.
+            img_side, img_top = self.capture_views()
+            ctx["snapshot"] = repo_relative(self.save_snapshot(img_side, img_top, self.query_counter, "decision"))
+            prompt = move_choice_prompt(record, OPTIONS, QUESTION_INSTRUCTIONS)
+            # Only the offline mock gets the rule's move, to answer with; a real VLM never sees it
+            hint = ctx["rule_choice"] if isinstance(getattr(vlm, "inner", vlm), MockVLM) else None
 
         def job():
             t0 = time.time()
-            result = laya.choose(record, questions) if laya is not None else None
+            if vlm_decides:
+                result = vlm.choose_move(img_side, img_top, prompt, hint=hint)
+            else:
+                result = laya.choose(record, questions) if laya is not None else None
             return state, result, time.time() - t0, ctx
 
         self.active_job = ("decide", self.executor.submit(job))
 
-    def on_decision(self, state: MoveState, laya_result: Optional[Dict[str, Any]], elapsed: float,
+    def on_decision(self, state: MoveState, result: Optional[Dict[str, Any]], elapsed: float,
                     ctx: Dict[str, Any]):
+        """result: Laya's answer in setup C, the VLM's raw answer in setup B, None in setup D."""
         args = self.args
         rule_choice = ctx["rule_choice"]
-        if self.laya is None:
+        laya_result = result if args.decider == "laya" else None
+        vlm_rec = None
+        if args.decider == "vlm":
+            if not result or not result.get("ok"):
+                self.vlm_unanswered(result, elapsed, ctx)
+                return
+            self.consecutive_errors = 0
+            choice, how = parse_move_choice(result.get("text", ""), OPTIONS)
+            vlm_rec = {"text": (result.get("text") or "")[:300], "choice": choice, "parse": how,
+                       "latency_s": result.get("latency_s"), "server_ms": result.get("server_ms")}
+            # No rule fallback: an answer that is not a move is no move
+            chosen, source = (choice, "vlm") if choice else (None, "vlm_invalid")
+        elif self.laya is None:
             chosen, source = rule_choice, "rule"
         elif laya_result and laya_result.get("success") and laya_result.get("choice") in OPTIONS:
             chosen, source = laya_result["choice"], "laya"
@@ -233,17 +275,22 @@ class DirectionSession(Session):
         if laya_result is not None:
             laya_rec = {k: laya_result.get(k) for k in
                         ("success", "choice", "confidence", "probabilities", "latency_ms", "error", "model")}
-        self.results.log("decision", **ctx, cycle_latency_s=round(elapsed, 3), laya=laya_rec, source=source,
-                         chosen=chosen, final=final, guard_override=guard_override, explore=explored)
-        laya_txt = (f"Laya {laya_result.get('choice')} ({laya_result.get('confidence', 0):.2f}, "
-                    f"{laya_result.get('latency_ms', 0):.0f} ms) | ") if laya_result and laya_result.get("success") else ""
+        self.results.log("decision", **ctx, cycle_latency_s=round(elapsed, 3), laya=laya_rec, vlm=vlm_rec,
+                         source=source, chosen=chosen, final=final, guard_override=guard_override, explore=explored)
+        decider_txt = ""
+        if laya_result and laya_result.get("success"):
+            decider_txt = (f"Laya {laya_result.get('choice')} ({laya_result.get('confidence', 0):.2f}, "
+                           f"{laya_result.get('latency_ms', 0):.0f} ms) | ")
+        elif vlm_rec is not None:
+            answer = vlm_rec["choice"] or f"invalid answer {vlm_rec['text'][:60]!r}"
+            decider_txt = f"VLM {answer} ({vlm_rec['latency_s'] or 0:.1f} s) | "
         print(f"[Move #{ctx['query']}] {state.goal} {display(state.obj)}, jaws {state.jaws}, "
-              f"Z={state.eef[2]:.3f} | rule {rule_choice} | {laya_txt}-> {final}"
+              f"Z={state.eef[2]:.3f} | rule {rule_choice} | {decider_txt}-> {final}"
               + (" (explore)" if explored else "") + (" (DONE rejected: plan not finished)" if guard_override else ""))
 
         if final is None:
-            # A rejected DONE changes nothing, so it counts toward the idle limit. A decider that keeps
-            # answering DONE would otherwise loop until --max_cycles.
+            # A rejected DONE or an answer that is not a move changes nothing, so it counts toward the idle limit.
+            # A decider that keeps answering DONE would otherwise loop until --max_cycles.
             self.idle_actions += 1
             if args.episodes and self.idle_actions >= MAX_IDLE:
                 self.abandon(f"{MAX_IDLE} actions in a row changed nothing")
@@ -257,6 +304,30 @@ class DirectionSession(Session):
         else:
             self.pending_action = (final, state)
             print(f"  >>> Next move: [{final}] (Press 'X' or Enter to execute) <<<\n")
+
+    def vlm_unanswered(self, result: Optional[Dict[str, Any]], elapsed: float, ctx: Dict[str, Any]):
+        """
+        Setup B: the move question got no answer at all. That is a server or tunnel problem, not a wrong move, so
+        it does not count toward the idle limit. As with a failed perception query in step mode, unattended runs
+        retry with a growing pause and stop after --max_errors failures in a row.
+        """
+        args = self.args
+        result = result or {}
+        self.consecutive_errors += 1
+        self.results.log("decision", **ctx, cycle_latency_s=round(elapsed, 3), laya=None,
+                         vlm={"error": result.get("error") or "no answer", "latency_s": result.get("latency_s")},
+                         source=None, chosen=None, final=None, guard_override=False, explore=False)
+        print(f"\n[Move #{ctx['query']}] No answer from the VLM ({result.get('error') or 'no answer'}).")
+        if args.episodes and self.consecutive_errors >= args.max_errors:
+            print(f"[Episodes] {self.consecutive_errors} failed queries in a row (is the VLM server up?). Stopping.")
+            self.auto_trigger = False
+            self.stop_requested = True
+            return
+        if args.episodes and self.consecutive_errors > 1:
+            pause = min(60, 5 * self.consecutive_errors)
+            print(f"[Episodes] Failed query {self.consecutive_errors}/{args.max_errors} in a row; retrying in {pause} s.")
+            time.sleep(pause)
+        self.auto_trigger = bool(args.auto)
 
     def execute(self, act) -> bool:
         """Manual execution ('X') of the pending move."""

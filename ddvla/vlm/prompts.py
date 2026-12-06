@@ -2,7 +2,7 @@
 Every piece of text sent to the VLM. The server is a generic images + prompt endpoint, so changing what the
 VLM is asked only touches this file.
 """
-from typing import List
+from typing import Dict, List
 
 from ..catalog import display
 from ..planning.plan import RELATIONS
@@ -103,6 +103,29 @@ def perception_prompt(focus_object: str, reference_object: str = None) -> str:
     if reference_object:
         context += f"\nReference object (mention its position relative to the focus object): the {reference_object}"
     return f"{PERCEPTION_PROMPT}\n\n{context}\nDescribe the scene in valid JSON."
+
+
+# Setup B, before every move in direction mode: the same record and the same nine options Laya reads in setup C
+# (decision/direction.py), plus both camera views. The VLM answers with the option name alone, the way a VLA
+# outputs an action without explaining it, so a move costs one short generation (log.md Challenge 64).
+MOVE_CHOICE_MAX_NEW_TOKENS = 16   # an option name is a few tokens; the slack keeps a stray word or two
+
+
+def move_choice_prompt(record: str, criteria: Dict[str, str], instructions: str) -> str:
+    """record: decision.direction.move_record(); criteria: option key -> the situation it fits (OPTIONS)."""
+    options = "\n".join(f"- {key}: {text}" for key, text in criteria.items())
+    return f"""You choose the next move of the gripper of an SO-101 robotic arm on a tabletop, one small move at a time.
+Camera View 1 shows the table from the side and Camera View 2 from above. Forward is away from the robot base,
+and left and right are the robot's own left and right.
+
+Current state:
+{record}
+
+{instructions}
+Each option below is followed by the situation in which it is the right move:
+{options}
+
+Answer with one option name exactly as written in the list, and nothing else."""
 
 
 def grounding_query(target: str) -> str:

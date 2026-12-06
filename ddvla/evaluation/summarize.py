@@ -5,7 +5,7 @@ Aggregates results/runs/*/ (written by RunLogger) into comparison tables for the
   python -m ddvla.evaluation.summarize --tag baseline                  # only runs tagged "baseline"
   python -m ddvla.evaluation.summarize --group-by vlm,decision,perception
   python -m ddvla.evaluation.summarize --runs "20261125_*"             # glob on run folder names
-  python -m ddvla.evaluation.summarize --tag compare --group-by setup   # setups A, C and D side by side
+  python -m ddvla.evaluation.summarize --tag compare --group-by setup   # setups A, B, C and D side by side
 
 Prints a Markdown table and writes results/summary.csv (all metrics) and results/summary.tex
 (booktabs table for the report).
@@ -17,6 +17,11 @@ the requested side). Reported successes that fail the check are counted as false
 Episodes that end in reset, timeout, abandoned or interrupted count as failures. Tasks refused at planning
 because their placement spot is out of reach end as "unreachable" before any action, so like other episodes
 without an action they are not attempted; the Refused column counts them so they stay visible.
+
+Decider columns: "Decider = rule" is how often the decider's own choice matched the rule's on the same input,
+Laya's in setup C and the VLM's in setup B. "VLM wait p50" is the median time one decision waited for the VLM:
+the perception query in step mode, the move query in setup B, and nothing in setups C and D. "Invalid answers"
+is the share of setup B's move answers that were not one of the nine moves; those count as no move.
 """
 import argparse
 import csv
@@ -174,6 +179,10 @@ def summarize_group(runs: List[Tuple[Dict, List[Dict]]]) -> Dict[str, Any]:
     by_laya = [d for d in decisions if d.get("source") == "laya" and d.get("rule_choice")]
     decided = [d for d in decisions if d.get("final")]
     labelled = [d for d in decided if d.get("label")]
+    # Setup B: answers to the move question. A query that got no answer at all has no "parse" and stays out.
+    vlm_answers = [d for d in decisions if (d.get("vlm") or {}).get("parse")]
+    vlm_valid = [d for d in vlm_answers if d["vlm"].get("choice")]
+    by_vlm = [d for d in decisions if d.get("source") == "vlm" and d.get("rule_choice")]
 
     def latencies(rows, getter):
         out = []
@@ -188,6 +197,7 @@ def summarize_group(runs: List[Tuple[Dict, List[Dict]]]) -> Dict[str, Any]:
 
     laya_ms = latencies(laya_ok, lambda d: d["laya"]["latency_ms"])
     perc_s = latencies(perceived, lambda d: d["perception"]["latency_s"])
+    vlm_move_s = latencies(vlm_answers, lambda d: d["vlm"]["latency_s"])
     cycle_s = latencies(decisions, lambda d: d["cycle_latency_s"])
     plan_s = latencies(plans, lambda p: p["latency_s"])
     ground_mm = [v for g in groundings for v in (g.get("error_mm") or {}).values() if isinstance(v, (int, float))]
@@ -232,6 +242,12 @@ def summarize_group(runs: List[Tuple[Dict, List[Dict]]]) -> Dict[str, Any]:
         "vlm_calls_per_ep": mean([e["vlm_calls"] for e in attempted if e["vlm_calls"] is not None]),
         "ep_time_mean_s": mean([e["duration_s"] for e in attempted if isinstance(e["duration_s"], (int, float))]),
         "laya_rule_agreement": rate(sum(1 for d in by_laya if d.get("chosen") == d["rule_choice"]), len(by_laya)),
+        "vlm_move_answers": len(vlm_answers),
+        "vlm_move_valid_rate": rate(len(vlm_valid), len(vlm_answers)),
+        "vlm_move_exact_rate": rate(sum(1 for d in vlm_answers if d["vlm"]["parse"] == "exact"), len(vlm_answers)),
+        "vlm_rule_agreement": rate(sum(1 for d in by_vlm if d.get("chosen") == d["rule_choice"]), len(by_vlm)),
+        "vlm_move_latency_p50_s": percentile(vlm_move_s, 0.5),
+        "vlm_move_latency_p95_s": percentile(vlm_move_s, 0.95),
         "explore_rate": rate(sum(1 for d in decisions if d.get("explore")), len(decisions)),
         "labelled_decisions": len(labelled),
         "laya_label_acc": rate(sum(1 for d in labelled if (d.get("laya") or {}).get("choice") == d["label"]), len(labelled)),
@@ -254,6 +270,11 @@ def fmt_num(v: Optional[float], digits: int = 2) -> str:
     return "-" if v is None else f"{v:.{digits}f}"
 
 
+def first_set(*values: Optional[float]) -> Optional[float]:
+    """The first value that is not None: a column shared by setups that measure it in different places."""
+    return next((v for v in values if v is not None), None)
+
+
 def success_cell(s: Dict[str, Any]) -> str:
     if not s["episodes"]:
         return "-"
@@ -270,9 +291,10 @@ COMPACT_COLUMNS = [
     ("VLM calls/ep", lambda s: fmt_num(s["vlm_calls_per_ep"], 1)),
     ("Time/ep (s)", lambda s: fmt_num(s["ep_time_mean_s"], 0)),
     ("Laya accepted", lambda s: fmt_pct(s["laya_accept_rate"])),
-    ("Laya = rule", lambda s: fmt_pct(s["laya_rule_agreement"])),
+    ("Decider = rule", lambda s: fmt_pct(first_set(s["laya_rule_agreement"], s["vlm_rule_agreement"]))),
     ("Laya p50 (ms)", lambda s: fmt_num(s["laya_latency_p50_ms"], 0)),
-    ("VLM p50 (s)", lambda s: fmt_num(s["perception_latency_p50_s"], 1)),
+    ("VLM wait p50 (s)", lambda s: fmt_num(first_set(s["perception_latency_p50_s"], s["vlm_move_latency_p50_s"]), 1)),
+    ("Invalid answers", lambda s: fmt_pct(None if s["vlm_move_valid_rate"] is None else 1 - s["vlm_move_valid_rate"])),
     ("Guard override", lambda s: fmt_pct(s["guard_override_rate"])),
 ]
 

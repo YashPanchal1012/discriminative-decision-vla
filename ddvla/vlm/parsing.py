@@ -6,11 +6,12 @@ Handles:
   - Trailing comma syntax errors (, } and , ])
   - Truncated generations (auto-closing strings, arrays, and dictionaries)
   - Perception schema normalization and regex fallback extraction for visual_state fields
+Also reads setup B's one-word move answers (parse_move_choice).
 """
 
 import json
 import re
-from typing import Dict, Any
+from typing import Any, Dict, Iterable, Optional, Tuple
 
 
 _VISUAL_KEY_ALIASES = {
@@ -172,3 +173,31 @@ def extract_json(raw_text: str, perception: bool = True) -> Dict[str, Any]:
         return {}
     print("[Planner Warning] JSON parse failed on raw output; extracting fields via regex...")
     return ensure_perception_keys({}, raw_text)
+
+
+# Characters a model may wrap around a one-word answer: quotes, backticks, Markdown bold, a final period
+_ANSWER_WRAPPING = "`'\"*.:;,!()[]{} \n\t"
+
+
+def parse_move_choice(text: str, options: Iterable[str]) -> Tuple[Optional[str], str]:
+    """
+    Setup B: the VLM's answer to the move question -> (option key or None, how it was read).
+
+      exact      the whole answer is one option name, ignoring case and wrapping such as quotes or a period
+      contained  a longer answer that names exactly one option, written in capitals as in the list
+      ambiguous  a longer answer that names more than one option
+      none       no option name at all, or an empty answer
+
+    Only exact and contained answers become moves; the caller counts anything else as no move. Inside a
+    longer answer only capitalized names count, so the word "open" in a sentence is not read as OPEN.
+    """
+    keys = list(options)
+    cleaned = (text or "").strip().strip(_ANSWER_WRAPPING).upper()
+    if not cleaned:
+        return None, "none"
+    if cleaned in keys:
+        return cleaned, "exact"
+    found = {k for k in keys if re.search(rf"(?<![A-Za-z_]){re.escape(k)}(?![A-Za-z_])", text)}
+    if len(found) == 1:
+        return found.pop(), "contained"
+    return None, "ambiguous" if found else "none"
