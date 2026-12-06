@@ -11,7 +11,7 @@ Vision-language-action models such as RT-2 and OpenVLA write robot actions one t
 instruction + side and overhead camera views
         |
         v
-VLM: Qwen3.5-9B on a Colab GPU      plans the task once, e.g. PICK(red_cube) then PLACE(red_cube, left_of, blue_cube)
+VLM: Qwen3-VL-8B on a Colab GPU     plans the task once, e.g. PICK(red_cube) then PLACE(red_cube, left_of, blue_cube)
         |                           finds each object in the overhead view: a box, then a SAM 2 mask
         |                           describes the scene on every decision cycle
         v
@@ -44,7 +44,7 @@ ddvla/                    the Python package
   evaluation/             results log, simulator truth, labels and training rows, success check, tables
 colab/                    the VLM server and two ways to start it on Colab
 tests/                    pytest suite, about 10 seconds
-results/                  logged runs and the labelled decision set, committed
+results/                  logged runs, offline comparisons and labelled rows, mapped to log.md in results/README.md
 figures/                  report figures
 log.md                    engineering log
 ```
@@ -86,11 +86,13 @@ Keep that terminal open. It sends a heartbeat every four minutes, which stops Co
 
 From the browser: open `colab/vlm_server.ipynb` in Colab, choose an L4 runtime, run all cells, and keep the tab open.
 
-Either way, the server prints a `trycloudflare.com` URL. Put it in `.env` as `VLM_URL=...`. The first start downloads about 20 GB of weights.
+Either way, the server prints a `trycloudflare.com` URL. Put it in `.env` as `VLM_URL=...`. The first start downloads about 18 GB of weights. Cloudflare sometimes refuses a new tunnel from a Colab VM. The server then logs the refusal and tries again for about 11 minutes, which is usually enough.
 
-The server runs Qwen3.5-9B with SAM 2 for object masks, with Qwen's thinking mode turned off so answers come back as plain JSON. It also installs `flash-linear-attention`, which runs Qwen3.5's linear-attention layers on fast kernels, and checks them with one short generation at start-up. If the server stops with "Warm-up generation failed", start it again with `python colab/launch_vlm.py --no-fast-kernels`, or untick `FAST_KERNELS` in the notebook. That path is slower but always works.
+The server runs Qwen3-VL-8B with SAM 2 for object masks, and checks the model with one short generation at start-up.
 
-On a machine with its own GPU you can also run `python colab/vlm_server.py` and use `http://127.0.0.1:8000`. The 9B model needs about 20 GB of GPU memory, so on a smaller card set `VLM_MODEL_ID=Qwen/Qwen3.5-2B` for testing. If Qwen3.5 turns out too slow on Colab, `VLM_MODEL_ID=Qwen/Qwen3-VL-8B-Instruct` switches back to the model every earlier run used.
+Qwen3.5-9B was the default from log.md Challenge 58 until its first Colab run in Challenge 62. There it answered perception queries 44% slower than Qwen3-VL-8B and put 4 of 30 grounding boxes more than 20 mm off, against none for Qwen3-VL-8B on the same images. It still works with `python colab/launch_vlm.py --model Qwen/Qwen3.5-9B`, or by changing `MODEL_ID` in the notebook. For that model the server turns Qwen's thinking mode off, so answers come back as plain JSON, and installs `flash-linear-attention` for its linear-attention layers. If it stops with "Warm-up generation failed", start it again with `--no-fast-kernels`, or untick `FAST_KERNELS` in the notebook.
+
+On a machine with its own GPU you can also run `python colab/vlm_server.py` and use `http://127.0.0.1:8000`. The 8B model needs about 18 GB of GPU memory, so on a smaller card set `VLM_MODEL_ID` to a smaller model for testing, such as `Qwen/Qwen3-VL-2B-Instruct`.
 
 ## Running a session
 
@@ -123,7 +125,7 @@ The most used options are below. `python -m ddvla.run --help` lists the rest.
 | `--max_cycles N` | End an episode as a timeout after N decision cycles |
 | `--headless` | No viewer window; cameras still render offscreen |
 | `--perception hsv` | Color grounding instead of VLM grounding; works for the cubes only |
-| `--laya_checkpoint DIR` | Use a fine-tuned Laya checkpoint instead of the published zero-shot model |
+| `--laya_checkpoint DIR` | Use a fine-tuned Laya checkpoint, a local folder or a Hugging Face repo id, instead of the published zero-shot model |
 | `--tags a,b` | Labels stored with the run, used to filter and group results |
 
 Unattended runs freeze the physics while a VLM query is pending, so the decision acts on the scene the VLM saw and VLM latency cannot change the outcome. log.md Challenge 57 has the details.
@@ -133,22 +135,22 @@ Unattended runs freeze the physics while a VLM query is pending, so the decision
 Start a session with the viewer, click the terminal, press T and type a task.
 
 ```bash
-python -m ddvla.run --mode direction --laya_checkpoint checkpoints/laya-moves --vlm mock --perception hsv --seed 7   # setup C
-python -m ddvla.run --mode direction --decider rules --vlm mock --perception hsv --seed 7                            # setup D
-python -m ddvla.run --decider rules --vlm mock --perception hsv --seed 7                                             # setup A
+python -m ddvla.run --mode direction --laya_checkpoint yashpanchal1012/so101-laya-moves --vlm mock --perception hsv --seed 7   # setup C
+python -m ddvla.run --mode direction --decider rules --vlm mock --perception hsv --seed 7                                      # setup D
+python -m ddvla.run --decider rules --vlm mock --perception hsv --seed 7                                                       # setup A
 ```
 
 Offline, the mock VLM reads the task from the words themselves. Name the objects as "red cube", "green cube" or "blue cube", and the relation as "to the left of", "to the right of", "in front of", "behind" or "next to". Left and right are the robot's, "in front of" is closer to the robot base and "behind" is farther from it. One object and no relation is a pick, such as "Lift the blue cube". Two objects and a relation is a pick and place, such as "Put the green cube behind the red cube". With the Colab VLM, any wording works, and the pen and the can can be found too.
 
-Without `--auto`, P proposes the next step or move and X runs it, so you can read each decision before it happens. With `--auto` the session runs until the task is done, then waits for the next T. Q loads the next scene, and the same `--seed` gives the same scenes in the same order. To disturb a task, double-click an object in the viewer and Ctrl+drag it. A "[Plan Warning] ... clamped" line means the spot was out of reach and was pulled back inside, sometimes onto the other cube, so choose another relation or press Q.
+Without `--auto`, P proposes the next step or move and X runs it, so you can read each decision before it happens. With `--auto` the session runs until the task is done, then waits for the next T. Q loads the next scene, and the same `--seed` gives the same scenes in the same order. To disturb a task, double-click an object in the viewer and Ctrl+drag it. When the spot a task asks for is out of reach, the planner moves it to the nearest reachable point and prints a "[Plan Warning] ... clamped" line. If the object would overlap another object there, the session prints "Task refused" instead and the arm does not move, so choose another relation or press Q.
 
 ## Direction mode: setups C and D
 
 In step mode the VLM looks at the scene before every step. Direction mode moves that work to the decision layer. The VLM plans the task and finds the objects once, and then the decider picks one small move at a time from telemetry and that cached scene, so no decision waits for the VLM.
 
 ```bash
-python -m ddvla.run --auto --mode direction --laya_checkpoint checkpoints/laya-moves   # setup C: Laya picks each move
-python -m ddvla.run --auto --mode direction --decider rules                            # setup D: a rule picks each move
+python -m ddvla.run --auto --mode direction --laya_checkpoint yashpanchal1012/so101-laya-moves   # setup C: Laya picks each move
+python -m ddvla.run --auto --mode direction --decider rules                                      # setup D: a rule picks each move
 ```
 
 There are nine moves: forward, back, left, right, up, down, close, open and done. Forward is away from the robot base and left is the robot's left. A move goes until the gripper lines up with the current target on that axis, or reaches the travel or grasp height, and at most 6 cm with open jaws or 12 cm while carrying. The current target is the object during a pick and the placement spot during a place. A move that heads away from the target still goes 1 cm, so a wrong choice costs a detour instead of a crash.
@@ -170,13 +172,15 @@ python -m ddvla.decision.finetune --base checkpoints/laya-moves-1 --data results
 
 These settings fit the 8 GB laptop GPU. Micro-batch 1 keeps a full fine-tune of Laya's 395M parameters at about 7.9 GB, and each pass over 3,000 rows takes about 50 minutes. One pass from the published model is not reliable: two runs on similar rows reached 96% and 89%, and the weaker one got only half of the MOVE_UP rows right. The second command continues from the first with `--base`. Larger micro-batches spill into system memory and stall, and `--freeze_encoder`, which trains only the decision head, was no better than guessing after 300 steps. On a 16 GB or larger GPU, leave out `--micro_batch` and `--grad_accum` and train for more epochs.
 
-The checkpoint in `checkpoints/laya-moves` came from two such passes: the first on rows from before the release-height change in log.md Challenge 60, the second continuing from it on the current rows. It chose the rule's move on 97.6% of the 900 held-out rows and on 506 of 521 states logged in real setup D runs, at about 50 ms per decision on the laptop GPU. `--base` is also how to adapt a checkpoint when the states it reads change. Checkpoints are not in git, so each machine trains its own or copies `checkpoints/laya-moves` from a teammate.
+The project's checkpoint came from two such passes: the first on rows from before the release-height change in log.md Challenge 60, the second continuing from it on the current rows. It chose the rule's move on 97.6% of the 900 test rows and on 506 of 521 states logged in real setup D runs, at about 50 ms per decision on the laptop GPU. The test rows are not strictly held out: 11 of them also appear in the training or calibration rows, because distances are rounded to 0.1 cm and identical records repeat. `--base` is also how to adapt a checkpoint when the states it reads change.
+
+The checkpoint is published on the Hugging Face Hub as [`yashpanchal1012/so101-laya-moves`](https://huggingface.co/yashpanchal1012/so101-laya-moves). `--laya_checkpoint` takes that id directly, so a fresh clone downloads it on first use, about 840 MB. Checkpoints you train yourself go in `checkpoints/`, which git ignores because the weights are too large for GitHub. Always pass `--laya_checkpoint` for setup C. Without it, direction mode loads the published zero-shot model, which chose the right move on only 19% of rows.
 
 To test a checkpoint on real states, label a direction-mode run and score the checkpoint on it:
 
 ```bash
 python -m ddvla.evaluation.label_moves --tag my-run --out results/eval/moves.jsonl
-python -m ddvla.evaluation.score_laya results/eval/moves.jsonl --checkpoint checkpoints/laya-moves
+python -m ddvla.evaluation.score_laya results/eval/moves.jsonl --checkpoint yashpanchal1012/so101-laya-moves
 ```
 
 `label_moves` gives each decision two labels: the rule applied to what the decider saw, and the rule applied to simulator truth. Rows where the two differ are tagged perception-limited, because no decider reading the perceived state could have known better. `--explore 0.3` makes a run execute a random move now and then, which visits off-nominal states and gives more varied rows. Each row keeps the option texts its run logged, so after changing the options in `direction.py`, add `--current-options` to score a newer checkpoint on older runs.
@@ -199,7 +203,7 @@ python -m ddvla.evaluation.summarize --tag my-tag --per-episode    # reported ou
 python -m ddvla.evaluation.label_decisions --tag my-tag            # labelled decision set for scoring Laya
 ```
 
-The summary writes `results/summary.csv` and a booktabs table in `results/summary.tex` for the report. A success only counts when the simulator confirms the task was done: a picked object is in the gripper at least 25 mm up, and a placed object is released, upright, and on the requested side of the reference. `ddvla/evaluation/task_check.py` runs this check. Reported successes that fail this check show up as false successes.
+The summary writes `results/summary.csv` and a booktabs table in `results/summary.tex` for the report. A success only counts when the simulator confirms the task was done: a picked object is in the gripper at least 25 mm up, and a placed object is released, upright, and on the requested side of the reference. `ddvla/evaluation/task_check.py` runs this check. Reported successes that fail this check show up as false successes. A task refused because its spot is out of reach ends as `unreachable` before the arm moves. Like other episodes without an action, it stays out of the success rate, and the Refused column counts it.
 
 `label_decisions` labels every logged decision from simulator truth, using the jaw contacts, the servo angle and the object heights, and writes rows in Laya's `{state, questions, expected}` format. The same file scores zero-shot Laya, a fine-tuned checkpoint and the rule fallback. Normal runs give mostly "continue with the current step" decisions, so `--perturb 0.3` adds probe decisions for the rarer cases: it saves the whole simulator state, injects one fault such as a dropped object or jaws closed on nothing, logs one decision, and restores the state exactly. Probe decisions are never executed, so they do not change episodes or success rates.
 
@@ -212,7 +216,7 @@ python -m ddvla.evaluation.label_decisions --tag train --exclude-ambiguous \
     --disjoint-from results/eval/decisions.jsonl --out results/train/decisions.jsonl
 ```
 
-On an L4 with Qwen3-VL-8B, one such episode took 2.6 to 3.8 minutes and gave about 15 labelled rows, as measured in log.md Challenge 54. Qwen3.5-9B has not been timed yet.
+On an L4 with Qwen3-VL-8B, one such episode took 2.6 to 3.8 minutes and gave about 15 labelled rows, as measured in log.md Challenge 54.
 
 ## Tests
 

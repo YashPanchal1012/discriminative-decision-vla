@@ -1,10 +1,15 @@
 """
-Tests for ddvla/evaluation/task_check.py, using end states from the 20261125_165112 benchmark run.
+Tests for ddvla/evaluation/task_check.py, using end states from the 20261125_165112 benchmark run, and for how
+summarize.py counts tasks refused as unreachable.
 
   python -m pytest tests/test_task_check.py
 """
+import json
+
 import pytest
 
+from ddvla.evaluation.results_log import RunLogger
+from ddvla.evaluation.summarize import summarize_group
 from ddvla.evaluation.task_check import check_episode
 from ddvla.planning.plan import parse_instruction
 
@@ -76,3 +81,28 @@ def test_falls_back_to_plan_and_handles_missing_truth():
     gt = truth({"red_cube": [-0.25, -0.06, 0.8909]}, held=["red_cube"])
     assert check_episode("Do the thing", plan, gt, REST)["ok"] is True
     assert check_episode("Pick up the red cube", None, None, REST)["ok"] is None
+
+
+def test_refused_tasks_are_counted_and_listed(tmp_path):
+    """A task refused as unreachable runs no action, so it is not attempted, but summarize still counts it and
+    lists it next to the simulator check (log.md Challenge 63)."""
+    log = RunLogger(str(tmp_path / "r1"), {"mode": "direction", "setup": "D"})
+    log.start_episode("Put the red cube behind the blue cube")
+    log.log("grounding", query=1, ground_truth=REST)
+    log.log("plan", query=1, valid=False, unreachable=True, error="the spot behind the blue cube is out of reach")
+    log.final_truth_fn = lambda: truth({})
+    log.end_episode("unreachable", reason="the spot behind the blue cube is out of reach")
+    log.start_episode("Pick up the red cube")
+    log.log("grounding", query=2, ground_truth=REST)
+    log.log("execution", action="move", move="CLOSE", success=True)
+    log.final_truth_fn = lambda: truth({"red_cube": [-0.25, -0.06, 0.8909]}, held=["red_cube"])
+    log.end_episode("success")
+    log.close()
+
+    with open(tmp_path / "r1" / "events.jsonl", encoding="utf-8") as f:
+        events = [json.loads(line) for line in f]
+    s = summarize_group([({"run_id": "r1"}, events)])
+    assert s["unreachable"] == 1
+    assert (s["episodes"], s["successes"]) == (1, 1)   # only the pick was attempted
+    assert [e["outcome"] for e in s["_episodes"]] == ["unreachable", "success"]
+    assert s["_episodes"][0]["check"]["ok"] is False   # the red cube never moved

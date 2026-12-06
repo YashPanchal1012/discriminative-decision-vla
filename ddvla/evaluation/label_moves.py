@@ -83,7 +83,9 @@ def label_run(meta: Dict[str, Any], events: List[Dict[str, Any]], skipped: Count
             if rec and rest:
                 try:
                     skills = [Skill(**s) for s in rec["skills"]]
-                    true_plan = expand_plan(ev.get("instruction", ""), skills, {k: (v[0], v[1]) for k, v in rest.items()})
+                    # The plan this run executed: keep clamped spots, as the live loop did before Challenge 63
+                    true_plan = expand_plan(ev.get("instruction", ""), skills,
+                                            {k: (v[0], v[1]) for k, v in rest.items()}, refuse_unreachable=False)
                 except (PlanError, KeyError, TypeError):
                     true_plan = None
         elif kind == "decision" and ev.get("mode") == "direction":

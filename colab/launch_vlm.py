@@ -34,7 +34,7 @@ REMOTE_RUN_SCRIPT = "/content/run_server.sh"
 REMOTE_ENV_FILE = "/content/vlm_env.sh"   # sourced by run_server.sh: VLM_MODEL_ID and HF_TOKEN
 REPO_ENV_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".env")
 
-DEFAULT_MODEL = "Qwen/Qwen3.5-9B"
+DEFAULT_MODEL = "Qwen/Qwen3-VL-8B-Instruct"   # back from Qwen3.5-9B after its first Colab run (log.md Ch. 62)
 
 # Colab reclaims a runtime once its Jupyter kernel has been idle for roughly 15-40 minutes. The server
 # runs as a plain process started over ssh, and neither ssh nor tunnel traffic counts as kernel activity.
@@ -58,6 +58,11 @@ if sys.platform == "win32":
     if os.path.isfile(os.path.join(_win_ssh, "ssh.exe")):
         os.environ["PATH"] = _win_ssh + os.pathsep + os.environ.get("PATH", "")
 
+# The colab CLI draws its panels with box-drawing characters and the VM's logs hold tqdm bars. Have every child
+# write UTF-8 and read it back as UTF-8, replacing what does not decode. Decoding with the Windows default,
+# cp1252, crashed subprocess's reader thread on one such byte and hid why `colab new` had failed (log.md Ch. 62).
+os.environ["PYTHONIOENCODING"] = "utf-8"
+
 
 def run_cmd(cmd, check=True, capture=True, timeout=30):
     """Executes a command and returns stripped output."""
@@ -73,6 +78,8 @@ def run_cmd(cmd, check=True, capture=True, timeout=30):
             stdout=subprocess.PIPE if capture else None,
             stderr=subprocess.PIPE if capture else None,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout,
         )
     except subprocess.TimeoutExpired:
@@ -113,7 +120,7 @@ def heartbeat() -> str:
     try:
         res = subprocess.run(
             [colab_exe, "exec", "-s", SESSION_NAME, "-f", HEARTBEAT_CODE_FILE, "--timeout", "90"],
-            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=150,
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=150,
         )
         out = (res.stdout or "") + (res.stderr or "")
     except subprocess.TimeoutExpired:
@@ -285,8 +292,12 @@ if __name__ == "__main__":
     parser.add_argument("--no-keepalive", action="store_true",
                         help="Return after launch instead of keeping the VM alive from this terminal")
     parser.add_argument("--no-fast-kernels", action="store_true",
-                        help="Skip flash-linear-attention and use the slower PyTorch path for Qwen3.5")
+                        help="Qwen3.5 only: skip flash-linear-attention and use the slower PyTorch path")
     args = parser.parse_args()
+    # Redirected output on Windows is cp1252, so a log line with a tqdm bar must not crash the keep-alive loop
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="replace")
 
     if args.stop:
         stop_session()

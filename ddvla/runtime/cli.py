@@ -47,7 +47,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="laya: Laya chooses (step mode falls back to the rule when Laya is unsure); "
                         "rules: the rule decides every cycle")
     g.add_argument("--laya_checkpoint", default=None,
-                   help="Directory of a fine-tuned Laya checkpoint (default: the published zero-shot model)")
+                   help="Fine-tuned Laya checkpoint: a local directory or a Hugging Face repo id, e.g. "
+                        "yashpanchal1012/so101-laya-moves for setup C (default: the published zero-shot model)")
     g.add_argument("--perception", choices=["hsv", "vlm", "hybrid"], default=None,
                    help="Object grounding: hsv color masks (cubes only), vlm boxes + SAM 2 masks, or hybrid "
                         "(default: vlm with a remote VLM, hsv otherwise)")

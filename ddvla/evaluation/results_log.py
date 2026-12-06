@@ -24,8 +24,9 @@ import numpy as np
 
 SCHEMA_VERSION = 1
 
-# Episode outcomes written to episode_end
-OUTCOMES = ("success", "timeout", "reset", "abandoned", "interrupted")
+# Episode outcomes written to episode_end. "unreachable": the task was refused at planning because its
+# placement spot is out of reach (planning/plan.py UnreachablePlacement), so the arm never moved.
+OUTCOMES = ("success", "timeout", "reset", "abandoned", "interrupted", "unreachable")
 
 
 def now_iso() -> str:

@@ -62,7 +62,9 @@ def label_run(meta: Dict[str, Any], events: List[Dict[str, Any]], skipped: Count
                 continue   # decisions under this plan are counted as skipped below
             try:
                 skills = [Skill(**s) for s in rec["skills"]]
-                plan = expand_plan(ev.get("instruction", ""), skills, {k: (v[0], v[1]) for k, v in rest.items()})
+                # The plan this run executed: keep clamped spots, as the live loop did before Challenge 63
+                plan = expand_plan(ev.get("instruction", ""), skills, {k: (v[0], v[1]) for k, v in rest.items()},
+                                   refuse_unreachable=False)
             except (PlanError, KeyError, TypeError) as e:
                 print(f"[label] {run_id}: could not rebuild plan for query {ev.get('query')}: {e}")
                 continue

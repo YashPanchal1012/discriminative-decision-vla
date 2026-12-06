@@ -20,8 +20,10 @@ with open(FIXTURES, encoding="utf-8") as f:
 
 
 def rebuild(case):
+    """The plan as label_decisions.py rebuilds it: logged episodes keep their clamped spots."""
     skills = [Skill(**s) for s in case["skills"]]
-    return expand_plan(case["instruction"], skills, {k: (v[0], v[1]) for k, v in case["rest"].items()})
+    return expand_plan(case["instruction"], skills, {k: (v[0], v[1]) for k, v in case["rest"].items()},
+                       refuse_unreachable=False)
 
 
 @pytest.mark.parametrize("case", CASES, ids=[c["note"][:50] for c in CASES])

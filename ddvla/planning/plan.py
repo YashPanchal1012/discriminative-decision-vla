@@ -6,7 +6,10 @@ Task plans: what the robot should do, as a list of skills expanded into executab
   2. expand_plan() turns skills into ordered STEPS:
        PICK  -> APPROACH, DESCEND, GRASP, LIFT
        PLACE -> TRANSPORT, LOWER, RELEASE
-     then DONE. Placement points are computed from the grounded object positions.
+     then DONE. Placement points are computed from the grounded object positions. A point outside the arm's
+     reach moves to the nearest reachable point, unless the object would overlap another one there; then the
+     task is refused with UnreachablePlacement instead of placing the object somewhere the instruction did
+     not ask for.
 
 Spatial relations use the ROBOT'S frame: the base sits at X = -0.52 m looking along +X over the table, so
 its left is +Y, its right is -Y, "in front of" is closer to the robot (-X) and "behind" is farther (+X).
@@ -51,6 +54,11 @@ PLACE_STEP_KINDS = ["TRANSPORT", "LOWER", "RELEASE"]
 
 class PlanError(ValueError):
     """A VLM task plan that is malformed or cannot be executed."""
+
+
+class UnreachablePlacement(PlanError):
+    """A placement spot outside the arm's reach whose nearest reachable point would overlap another object.
+    The plan itself is fine; the task cannot be done as asked, so asking the VLM again would not help."""
 
 
 # ------------------------------------------------------------------------------
@@ -195,11 +203,17 @@ def compute_place_xy(
     reference: str,
     relation: str,
     positions: Dict[str, Tuple[float, float]],
+    refuse_unreachable: bool = True,
 ) -> Tuple[Tuple[float, float], List[str]]:
     """
     Placement point for `obj` relative to `reference`.
     Center distance = half-extent(reference) + half-extent(obj) + PLACE_GAP_M along the relation direction.
     "near" uses the side of the reference that faces the object's current position.
+
+    A point outside the reach region moves to the nearest reachable point. If the object would overlap another
+    object there, which is how a spot "behind" a cube at the far edge of reach ended up on that cube
+    (log.md Challenges 60, 62 and 63), raises UnreachablePlacement instead. refuse_unreachable=False keeps the
+    clamped point, for offline labelling that rebuilds a plan a run actually executed.
     """
     warnings: List[str] = []
     if reference not in positions:
@@ -219,7 +233,16 @@ def compute_place_xy(
     xy = ref_xy + direction * dist
 
     clamped = np.array(clamp_to_reach(float(xy[0]), float(xy[1])))
-    if np.linalg.norm(clamped - xy) > 1e-6:
+    shift = float(np.linalg.norm(clamped - xy))
+    if shift > 1e-6:
+        blocker = next((other for other, oxy in positions.items() if other != obj and
+                        float(np.linalg.norm(np.array(oxy, dtype=float) - clamped))
+                        < OBJECT_CATALOG[other]["half_extent"] + OBJECT_CATALOG[obj]["half_extent"]), None)
+        if blocker is not None and refuse_unreachable:
+            raise UnreachablePlacement(
+                f"the spot {RELATION_PHRASES[relation]} the {display(reference)} is {shift * 1000:.0f} mm "
+                f"outside the arm's reach, and the nearest reachable spot would overlap the {display(blocker)}"
+            )
         warnings.append(
             f"placement point ({xy[0]:.3f}, {xy[1]:.3f}) is outside the reliable reach region; "
             f"clamped to ({clamped[0]:.3f}, {clamped[1]:.3f})"
@@ -241,8 +264,10 @@ def expand_plan(
     instruction: str,
     skills: List[Skill],
     positions: Dict[str, Tuple[float, float]],
+    refuse_unreachable: bool = True,
 ) -> TaskPlan:
-    """Expands skills into executable steps, computing placement points from grounded positions."""
+    """Expands skills into executable steps, computing placement points from grounded positions.
+    refuse_unreachable: see compute_place_xy; offline labelling passes False."""
     steps: List[Step] = []
     warnings: List[str] = []
     sim_positions = dict(positions)  # where placed objects will end up, for later skills
@@ -252,7 +277,7 @@ def expand_plan(
         if sk.name == "PICK":
             steps += [Step(kind, sk.obj) for kind in PICK_STEP_KINDS]
         else:
-            place_xy, w = compute_place_xy(sk.obj, sk.reference, sk.relation, sim_positions)
+            place_xy, w = compute_place_xy(sk.obj, sk.reference, sk.relation, sim_positions, refuse_unreachable)
             warnings += w
             steps += [Step(kind, sk.obj, sk.reference, sk.relation, place_xy) for kind in PLACE_STEP_KINDS]
             sim_positions[sk.obj] = place_xy
