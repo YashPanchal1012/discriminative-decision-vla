@@ -40,3 +40,4 @@ Thumbs.db
 # Course reports (kept outside git)
 CSCI_5551_Interim_Report_*.pdf
 Interim_Report_*.tex
+/presentation/
