@@ -212,7 +212,7 @@ def compute_place_xy(
 
     A point outside the reach region moves to the nearest reachable point. If the object would overlap another
     object there, which is how a spot "behind" a cube at the far edge of reach ended up on that cube
-    (log.md Challenges 60, 62 and 63), raises UnreachablePlacement instead. refuse_unreachable=False keeps the
+    in earlier runs, raises UnreachablePlacement instead. refuse_unreachable=False keeps the
     clamped point, for offline labelling that rebuilds a plan a run actually executed.
     """
     warnings: List[str] = []

@@ -2,7 +2,7 @@
 Mesh objects for the tabletop scene (assets in ddvla/sim/assets/objects/).
 
   pen.xml       YCB 040_large_marker scan (CC BY 4.0) with its original texture, 121 x 19 mm, and a
-                hexagonal collision prism so it does not roll out of the jaws (log.md Challenge 47)
+                hexagonal collision prism so it does not roll out of the jaws
   soda_can.xml  robosuite PickPlace can mesh and label (MIT), slimmed to 34 x 76 mm to fit the jaws
 
 The cubes are plain robosuite BoxObjects, created in scene.py.

@@ -3,7 +3,7 @@ Pinhole model of the overhead "birdview" camera: image pixels to tabletop coordi
 
 The camera sits at (-0.2, 0, 3.0) m looking straight down with a 45 degree vertical field of view.
 Pixels are projected onto the horizontal plane at the top face of a 4 cm cube (Z = 0.840 m), which is
-where the grounding measures object centers (log.md Challenge 23).
+where the grounding measures object centers.
 """
 from typing import Tuple
 
@@ -28,7 +28,7 @@ class OverheadCamera:
         u_c = u - (self.width / 2.0)
         v_c = v - (self.height / 2.0)
         # '+' is correct because frames are flipped vertically on capture ([::-1]); with '-' X mirrors about
-        # cam_pos[0] and every grasp lands 2 to 16 cm off target (log.md Challenge 41).
+        # cam_pos[0] and every grasp lands 2 to 16 cm off target.
         world_x = self.cam_pos[0] + (v_c / self.focal_length) * self.dz
         world_y = self.cam_pos[1] + (u_c / self.focal_length) * self.dz
         return float(world_x), float(world_y)

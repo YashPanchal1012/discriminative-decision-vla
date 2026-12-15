@@ -4,7 +4,7 @@ made of (APPROACH, DESCEND, GRASP, LIFT, TRANSPORT, LOWER, RELEASE, plus RECOVER
 
 Only robot sensors are used, as on the real arm: joint encoders with forward kinematics for the gripper
 position, the gripper servo angle and load, and the overhead camera through an ObjectLocator. Simulator
-object positions are never read here (log.md Challenge 5).
+object positions are never read here.
 """
 import time
 from typing import Optional, Tuple, Dict, Any, List
@@ -35,7 +35,7 @@ class SO101Controller:
 
     # Safe park pose: same fold as before, panned past the reach sector (|bearing| <= 55 deg) so the arm
     # lies over the base, off the table, and never occludes or adds yellow to the overhead view.
-    # The old pan of 0.80 rad parked the arm over the table at bearing ~ -46 deg (log.md Challenge 47).
+    # The old pan of 0.80 rad parked the arm over the table at bearing ~ -46 deg.
     Q_PARK = np.array([1.85, -0.30, 0.80, -0.30, 0.0])
 
     def __init__(self, env, locator: Optional[ObjectLocator] = None):
@@ -70,14 +70,14 @@ class SO101Controller:
         # Grip-site height measured when the jaws last closed on an object, while it still rests on its surface.
         # The swing jaw pushes the object down as it closes and the arm yields, so this sits several mm above the
         # commanded grasp height. Releasing relative to it sets the object down instead of pushing it into the
-        # table (log.md Challenge 60). None while nothing is held.
+        # table. None while nothing is held.
         self.grip_z: Optional[float] = None
         self.grasp_jaw_offset_m: float = CONFIG.GRASP_JAW_OFFSET_M
         self.ik_pitch_target: float = CONFIG.IK_PITCH_TARGET_RAD
         self.grasp_preshape_steps: int = CONFIG.GRASP_PRESHAPE_CLOSE_STEPS
         self.last_site_xy: Optional[Tuple[float, float]] = None  # grip_site XY target of the last vertical path
         # Last gripper command sent (+1 open, -1 close, 0 hold). The planner's idle loop keeps sending it
-        # between decisions, so a pre-shaped jaw stays pre-shaped while the VLM thinks (log.md Ch. 53).
+        # between decisions, so a pre-shaped jaw stays pre-shaped while the VLM thinks.
         self.last_gripper_cmd: float = self.GRIPPER_OPEN
         self.cached_site_xy: Optional[Tuple[float, float]] = None
         self._ik_data = None  # Dedicated MjData copy for thread-safe IK without sim state mutation
@@ -135,7 +135,7 @@ class SO101Controller:
         For oriented grasp (target_yaw != 0), aligns Joint 4 (wrist_roll)
         such that gripper jaws clamp perpendicular to the object's long axis.
         stay_near > 0 adds a cost on the change from q_init, so a chain of small moves keeps one arm
-        configuration instead of jumping to the other elbow solution (direction mode, log.md Challenge 59).
+        configuration instead of jumping to the other elbow solution in direction mode.
         """
         if pitch_target is None:
             pitch_target = self.ik_pitch_target
@@ -211,7 +211,7 @@ class SO101Controller:
         Where grip_site must go for an object (or a placement spot) at target_xy. The SO-101 jaws are
         asymmetric: the fixed jaw's inner face sits only ~24 mm from grip_site while the open moving jaw swings
         fully clear. Shift the site away from the fixed jaw, along the jaw axis of the solved wrist orientation,
-        so the object sits centered in the usable gap (log.md Challenge 45).
+        so the object sits centered in the usable gap.
         """
         if z_top is None:
             z_top = self.ELEVATION_HOVER
@@ -464,7 +464,7 @@ class SO101Controller:
         Pre-shape: the SO-101 moving jaw swings on a hinge. Fully open (1.745 rad) it sits high and sweeps down
         over the object's top edge when closing. Partially closing it at hover (each close command lowers the
         servo target by ~0.19 rad; 0 = hold) brings the jaw down beside the object, so the final close only
-        travels a few degrees onto the side face (log.md Challenge 45).
+        travels a few degrees onto the side face.
         Returns the gripper command that holds the jaw where it is: 0, or OPEN when pre-shaping is off.
         """
         if self.grasp_preshape_steps <= 0:
@@ -559,7 +559,7 @@ class SO101Controller:
         q_hover = self.cached_waypoints[0] if self.cached_waypoints else self.Q_PARK
         self.move_to_q(q_hover, gripper_cmd=self.GRIPPER_OPEN, trajectory_steps=20, settle_steps=8)
         # The object was dropped, knocked or never grasped, so it may have moved: the next APPROACH
-        # must locate it again instead of returning to the old spot (log.md Ch. 52)
+        # must locate it again instead of returning to the old spot
         self.forget_target()
 
         return {

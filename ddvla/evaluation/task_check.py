@@ -1,7 +1,7 @@
 """
 Checks from simulator truth whether an episode really did what the instruction asked. The live loop
 calls an episode a success when its DONE step runs, and DONE checks nothing for a PLACE task, so a
-can knocked over at the right spot counted as placed (log.md Challenge 56).
+can knocked over at the right spot counted as placed.
 
 The task comes from the instruction text when it parses (random instructions always do), otherwise
 from the VLM plan. So a plan that misread the instruction fails here even if it was carried out.

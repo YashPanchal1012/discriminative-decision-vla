@@ -1,7 +1,7 @@
 """
 Every physical threshold, tolerance and gain in one place, plus the workspace geometry helpers.
 
-Values that cite a log.md chapter were measured there; change them only with a new measurement.
+Many of these values were measured in the simulator; change them only with a new measurement.
 """
 
 from dataclasses import dataclass
@@ -32,7 +32,7 @@ class SO101Config:
     PLACE_RELEASE_CLEARANCE_M: float = 0.005 # Release this far above the grasp height to avoid pressing into the table
 
     # --------------------------------------------------------------------------
-    # Reach Workspace: a polar sector around the robot base (log.md Challenge 47)
+    # Reach Workspace: a polar sector around the robot base
     # --------------------------------------------------------------------------
     # Position IK is accurate out to r ~ 0.36 m, but the overhand pitch (IK_PITCH_TARGET_RAD) only holds
     # within ~10 deg out to r ~ 0.30 m; beyond that the gripper tilts. Wide bearings are fine up to r ~ 0.26 m.
@@ -56,7 +56,7 @@ class SO101Config:
     # Physical Tolerances & Success Thresholds
     # --------------------------------------------------------------------------
     ALIGN_TOLERANCE_M: float = 0.025         # Max horizontal planar error for alignment (25mm)
-    IK_PITCH_TARGET_RAD: float = 1.70        # sum(q1..q3): pi/2 = vertical; 1.70 = ~7.5 deg overhand cradle (log.md Ch. 25, 45)
+    IK_PITCH_TARGET_RAD: float = 1.70        # sum(q1..q3): pi/2 = vertical; 1.70 = ~7.5 deg overhand cradle
     GRASP_PRESHAPE_CLOSE_STEPS: int = 5      # Close commands at hover before descent (5 -> jaw ~0.785 rad, 6 -> ~0.593 rad); 0 = off
     GRASP_JAW_OFFSET_M: float = 0.004        # Grip-site shift away from the fixed jaw along the jaw axis (asymmetric SO-101 jaws)
     DESCENT_TOLERANCE_M: float = 0.020       # Max vertical delta from grasp Z to declare descend success (20mm)
@@ -71,12 +71,12 @@ class SO101Config:
     GRIPPER_CLAMP_MIN: float = -0.173        # Above this, gripper has stalled against an object (clamped)
     GRIPPER_CLAMP_MAX: float = 0.650         # Below this and above min, object is in jaws
     GRIPPER_OPEN_THRESHOLD: float = 0.650    # At or above this, the jaws count as open (wide open or pre-shaped)
-                                             # Measured (log.md Ch. 51): open 1.745, pre-shaped 0.785, clamped cube
+                                             # Measured: open 1.745, pre-shaped 0.785, clamped cube
                                              # 0.36-0.48, can -0.04, pen -0.173. Was 0.800, which put the pre-shaped
                                              # jaw on the closed side. Keep GRASP_PRESHAPE_CLOSE_STEPS <= 5 (6 -> 0.593).
     GRIPPER_HOLD_LOAD_MIN: float = 0.5       # |servo load| (N*m) above this with jaws not open = holding an object
                                              # (measured: hex pen 0.90-1.08, cube/can 3.35, empty-closed 0.015, open 0.04;
-                                             #  was 1.0 when the pen was a 14 mm box reading 2.2; log.md Ch. 47)
+                                             #  was 1.0 when the pen was a 14 mm box reading 2.2)
 
     # --------------------------------------------------------------------------
     # Controller Motion Trajectory & Settle Steps
@@ -106,7 +106,7 @@ class SO101Config:
     DIRECTION_TRAVEL_Z_TOL_M: float = 0.015  # At hover or carry height within this
     DIRECTION_MAX_STEP_M: float = 0.06       # Longest single move with open jaws
     DIRECTION_CARRY_MAX_STEP_M: float = 0.12 # Longest single move while holding: fewer, faster moves keep the
-                                             # object clamped for less time, since clamped cubes creep out (Ch. 57)
+                                             # object clamped for less time, since clamped cubes creep out
     DIRECTION_MIN_STEP_M: float = 0.01       # A move away from the target, or past it, still goes this far
     DIRECTION_PRESHAPE_ABOVE_RAD: float = 1.2  # Jaws wider than this are pre-shaped before the first move down
     DIRECTION_READY_XYZ: Tuple[float, float, float] = (-0.27, 0.0, 0.96)  # Start pose over the workspace middle

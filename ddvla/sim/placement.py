@@ -1,5 +1,5 @@
 """
-Spacing-aware object placement for the tabletop scene (log.md Challenge 47).
+Spacing-aware object placement for the tabletop scene.
 
 Objects spawn uniformly by area in a polar sector around the robot base, where the IK keeps the overhand
 grasp pitch, with a minimum edge-to-edge gap between any two objects and a keep-out around the robot stand.

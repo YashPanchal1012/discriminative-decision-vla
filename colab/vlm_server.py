@@ -9,7 +9,7 @@ machine with a GPU:  python colab/vlm_server.py  (then use http://127.0.0.1:8000
   POST /generate  images + prompt -> text. Every prompt is written client side, in ddvla/vlm/prompts.py.
   POST /ground    image + object description -> box (Qwen bbox_2d on a 0 to 1000 scale) + SAM 2 mask
 
-Qwen3.5-9B, the default from log.md Ch. 58 until Ch. 62, still works with VLM_MODEL_ID=Qwen/Qwen3.5-9B. It thinks
+Qwen3.5-9B, an earlier default, still works with VLM_MODEL_ID=Qwen/Qwen3.5-9B. It thinks
 before it answers by default. The server turns that off (enable_thinking=False) so answers come back as plain
 JSON quickly, and strips any <think> block that still appears.
 
@@ -48,7 +48,7 @@ from transformers import AutoModelForImageTextToText, AutoProcessor
 app = FastAPI(title="SO-101 VLM server", version="2.0.0")
 
 # Qwen3-VL-8B grounded with no box over 12 mm off where Qwen3.5-9B missed by 20 to 45 mm on the same images,
-# and answered perception queries in 10.6 s instead of 15.3 s (log.md Ch. 62)
+# and answered perception queries in 10.6 s instead of 15.3 s
 MODEL_ID = os.environ.get("VLM_MODEL_ID", "Qwen/Qwen3-VL-8B-Instruct")
 SAM2_MODEL_ID = os.environ.get("SAM2_MODEL_ID", "facebook/sam2.1-hiera-large")   # "none" disables SAM 2
 # Qwen2.5-VL boxes are in pixels of its resized input; Qwen3-VL and Qwen3.5 boxes are on a 0 to 1000 scale
@@ -329,7 +329,7 @@ def run_tunnel(port: int = 8000, endpoint_file: str = "/content/vlm_endpoint.txt
 
     trycloudflare.com sometimes refuses a new quick tunnel with HTTP 429, and cloudflared then exits without a
     URL. On 2026-11-29 that happened on a Colab VM, which shares its address with many other users, and the same
-    command worked a few minutes later (log.md Ch. 62). So an exit without a URL is reported with cloudflared's
+    command worked a few minutes later. So an exit without a URL is reported with cloudflared's
     last lines and retried with a growing pause, about 11 minutes in all, inside launch_vlm.py's wait.
     """
     time.sleep(2.0)

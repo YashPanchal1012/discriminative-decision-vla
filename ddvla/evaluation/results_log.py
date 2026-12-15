@@ -7,7 +7,7 @@ Each run writes results/runs/<run_id>/ (run_id matches the data/runs/<run_id>/ s
                   episode_start, grounding, plan, decision, execution, error, episode_end
 
 Simulator ground truth (true object poses) is recorded under "ground_truth" for EVALUATION ONLY.
-It is never passed to the VLM, Laya or the controller (log.md takeaway #1: no simulator cheats).
+It is never passed to the VLM, Laya or the controller.
 
 Summaries for the report:  python -m ddvla.evaluation.summarize
 """

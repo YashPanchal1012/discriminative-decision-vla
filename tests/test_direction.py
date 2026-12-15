@@ -124,7 +124,7 @@ def test_labeller_uses_simulator_truth():
 
 def test_synthetic_grasp_states_look_like_live_ones():
     """Right after a grasp the gripper is lined up at grasp height. Synthetic rows that drew this state with large
-    offsets taught Laya to answer CLOSE again instead of lifting (log.md Challenge 59)."""
+    offsets taught Laya to answer CLOSE again instead of lifting."""
     rows = generate(900, seed=3)
     grasps = [r for r in rows if r["meta"]["goal"] == "pick" and "Jaws: closed on the" in r["state"]]
     assert len(grasps) >= 20 and all(r["expected"]["next_move"] == "MOVE_UP" for r in grasps)

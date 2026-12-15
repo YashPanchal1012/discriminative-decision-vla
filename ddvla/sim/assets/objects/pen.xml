@@ -5,7 +5,7 @@
 
   Collision uses a hexagonal prism (18.6 mm across flats, 117 mm long, flat face down) instead of
   the round scan: the round hull rolls out from under the SO-101's swing jaw (9/20 lifts), while a
-  hex barrel, like most real ballpoints, stays put. See log.md Challenge 47.
+  hex barrel, like most real ballpoints, stays put.
 -->
 <mujoco model="pen">
   <asset>

@@ -58,7 +58,7 @@ def test_direction_moves_land_where_asked():
 
 def test_held_cube_stays_put_in_the_jaws():
     """A grasped and lifted cube must not creep in the jaws. With the jaw meshes as collision hulls, the jaws
-    pinched the cube by its top edge and it crept 2 to 13 mm in 20 s or dropped (log.md Challenge 60)."""
+    pinched the cube by its top edge and it crept 2 to 13 mm in 20 s or dropped."""
     import mujoco
 
     from ddvla.control.controller import SO101Controller

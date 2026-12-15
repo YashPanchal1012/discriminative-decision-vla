@@ -13,7 +13,7 @@ The oracle works out which skill is in progress (scanning back from the last ski
 whose end state holds), then which step of that skill matches the scene. Facts that sit within a small
 margin of a threshold are recorded in `ambiguous`, so borderline states can be scored separately.
 
-Thresholds were measured with scripted episodes (log.md Challenge 50):
+Thresholds were measured with scripted episodes:
   servo angle   open 1.745, pre-shaped 0.785, clamped cube 0.36-0.48, can -0.04, pen -0.173,
                 shut empty -0.174 rad. The pre-shaped jaws can already touch a cube on both sides,
                 so "clamped" needs both jaw contacts AND an angle below CLAMP_Q_MAX.

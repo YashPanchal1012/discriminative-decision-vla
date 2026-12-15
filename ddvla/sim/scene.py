@@ -28,7 +28,7 @@ CAMERA_SIZE = 512
 CONTROL_FREQ = 20
 
 # Extra solver passes that stop held objects creeping out of the swing jaw. This used to be patched into
-# robosuite's own base.xml; held-out lift rate went from 9/16 to 11/16 with it (log.md Challenge 45).
+# robosuite's own base.xml; held-out lift rate went from 9/16 to 11/16 with it.
 NOSLIP_ITERATIONS = 5
 
 
@@ -139,6 +139,6 @@ def make_env(seed: Optional[int] = None, headless: bool = False) -> MultiObjectL
         horizon=10_000_000,            # one continuous session; episodes are tracked by the run logger
         controller_configs=controller_configs,
         # Lift adds 0.02 rad of unseeded noise to the arm's start joints by default, so the same seed gave
-        # different trajectories. Off, same-seed runs repeat exactly (log.md Challenge 53).
+        # different trajectories. Off, same-seed runs repeat exactly.
         initialization_noise=None,
     )

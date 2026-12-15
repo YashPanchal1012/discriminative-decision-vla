@@ -23,7 +23,7 @@
       <geom type="mesh" pos="8.32667e-17 -0.000218214 0.000949706" quat="0 1 0 0" mesh="wrist_roll_follower_so101_v1" material="gripper_yellow" contype="0" conaffinity="0" group="1"/>
       <!-- Fixed jaw collision: a flat pad on the finger's inner face instead of the mesh. MuJoCo collides a mesh as
            its convex hull, and this bracket's hull spans the jaw gap with a slanted face that pinched cubes by their
-           top edge, so held cubes crept out and pivoted (log.md Challenge 60). In the grip-site frame the face runs
+           top edge, so held cubes crept out and pivoted. In the grip-site frame the face runs
            from x -29.7 mm at z -13 mm to x -24.3 mm at z -73 mm, measured from the mesh vertices. -->
       <geom name="fixed_jaw_pad" type="box" pos="-0.01359 0.0001 -0.07417" quat="0.99899 0 -0.04484 0" size="0.003 0.006 0.0301" group="0" friction="2.5 0.1 0.001" solref="0.01 1.0"/>
 

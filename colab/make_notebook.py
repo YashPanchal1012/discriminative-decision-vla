@@ -3,7 +3,7 @@ colab/make_notebook.py
 
 Builds colab/vlm_server.ipynb: a self-contained Colab notebook that serves the VLM from the browser, as an
 alternative to launch_vlm.py. A running cell in an open Colab tab keeps the runtime from being reclaimed as
-idle, which the CLI launcher has to work around (log.md Ch. 55).
+idle, which the CLI launcher has to work around.
 
 The notebook embeds colab/vlm_server.py, so nothing has to be uploaded. Rerun this after changing the server:
 

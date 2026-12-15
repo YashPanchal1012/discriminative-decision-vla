@@ -81,7 +81,7 @@ def base_x(r: float) -> float:
 
 def test_out_of_reach_spot_that_lands_on_an_object_is_refused():
     """A blue cube 0.30 m out puts the spot behind it 0.365 m out. The nearest reachable point, at the 0.31 m
-    reach limit, is 10 mm from the blue cube's center, so the red cube would land on it (log.md Challenge 63)."""
+    reach limit, is 10 mm from the blue cube's center, so the red cube would land on it."""
     assert issubclass(UnreachablePlacement, PlanError)   # both sessions' plan handlers catch it
     positions = {"red_cube": (-0.30, -0.15), "blue_cube": (base_x(0.30), 0.0)}
     with pytest.raises(UnreachablePlacement, match="outside the arm's reach.*overlap the blue cube"):

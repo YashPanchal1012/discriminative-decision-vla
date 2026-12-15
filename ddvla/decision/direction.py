@@ -39,7 +39,7 @@ MOVES: Dict[str, Tuple[float, float, float]] = {
 
 # Option key -> the situation in which it is the right move (Laya criteria). Each one uses the words of the
 # record lines it depends on (move_record below): a fine-tuned Laya never learned MOVE_UP while its text shared
-# no words with "closed on the red cube" or "below the hover height" (log.md Challenge 59).
+# no words with "closed on the red cube" or "below the hover height".
 OPTIONS: Dict[str, str] = {
     "MOVE_FORWARD": "the target is mostly farther from the robot",
     "MOVE_BACK": "the target is mostly closer to the robot",
@@ -161,7 +161,7 @@ def move_target(s: MoveState, move: str) -> Tuple[float, float, float]:
 
 
 def needs_preshape(s: MoveState, move: str, gripper_qpos: float) -> bool:
-    """The first move down toward an object pre-shapes the wide-open swing jaw (log.md Challenge 45)."""
+    """The first move down toward an object pre-shapes the wide-open swing jaw."""
     return (move == "MOVE_DOWN" and s.goal == "pick" and s.jaws == "open"
             and gripper_qpos > CONFIG.DIRECTION_PRESHAPE_ABOVE_RAD)
 

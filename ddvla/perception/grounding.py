@@ -1,11 +1,11 @@
 """
 Finds objects on the table in the overhead view and returns their pose as (X, Y, yaw) in world metres
-and radians. Only the camera image is used, never simulator object positions (log.md Challenge 5).
+and radians. Only the camera image is used, never simulator object positions.
 
 Modes:
-  hsv     color masks. Works for the three cubes; the textured pen and can need "vlm" (log.md Ch. 45).
+  hsv     color masks. Works for the three cubes; the textured pen and can need "vlm".
   vlm     the VLM server returns a box for the object (SAM 2 turns it into a mask on the server, or local
-          GrabCut does), and the mask contour gives the centroid and yaw (log.md Challenge 48).
+          GrabCut does), and the mask contour gives the centroid and yaw.
   hybrid  vlm first, hsv when the VLM misses.
 
 The VLM is never asked for yaw: it guesses angles rather than measuring them.
@@ -140,7 +140,7 @@ class ObjectLocator:
             yaw = 0.0
         else:
             # Square cube: face orientation is only defined modulo 90 deg. Its diagonal (56.6 mm) exceeds the
-            # jaw aperture (55.2 mm), so the jaws must clamp across faces (log.md Challenge 42).
+            # jaw aperture (55.2 mm), so the jaws must clamp across faces.
             edge = pts[0] - pts[1]
             yaw = float(np.arctan2(edge[0], edge[1]))
             yaw = float((yaw + np.pi / 4.0) % (np.pi / 2.0) - np.pi / 4.0)

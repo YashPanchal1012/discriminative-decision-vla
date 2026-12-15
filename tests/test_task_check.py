@@ -85,7 +85,7 @@ def test_falls_back_to_plan_and_handles_missing_truth():
 
 def test_refused_tasks_are_counted_and_listed(tmp_path):
     """A task refused as unreachable runs no action, so it is not attempted, but summarize still counts it and
-    lists it next to the simulator check (log.md Challenge 63)."""
+    lists it next to the simulator check."""
     log = RunLogger(str(tmp_path / "r1"), {"mode": "direction", "setup": "D"})
     log.start_episode("Put the red cube behind the blue cube")
     log.log("grounding", query=1, ground_truth=REST)

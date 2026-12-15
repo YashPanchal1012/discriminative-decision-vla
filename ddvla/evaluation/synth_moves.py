@@ -68,7 +68,7 @@ def sample_state(rng: random.Random) -> MoveState:
     roll = rng.random()
     goal = "done" if roll < 0.12 else ("place" if n_skills == 2 and roll < 0.55 else "pick")
     # A live place releases relative to the grip height measured after the grasp, which sits 0 to 15 mm above the
-    # nominal grasp height depending on the object and how the jaw closed on it (log.md Challenge 60)
+    # nominal grasp height depending on the object and how the jaw closed on it
     grip_z = OBJECT_CATALOG[obj]["grasp_z"] + rng.uniform(0.0, 0.015) if goal == "place" else None
     low, travel = low_and_travel_z("place" if goal == "place" else "pick", obj, grip_z)
     if goal == "pick":

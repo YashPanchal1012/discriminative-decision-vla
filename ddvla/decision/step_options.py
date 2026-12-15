@@ -3,7 +3,7 @@ Step mode: the options Laya chooses between each cycle, written from the current
 
 Options: redo the previous step, the current step, the next step, RECOVER, REPLAN. Each option is described
 by the state in which it is the right next action (its precondition), so one Laya model serves any task
-without fixed labels (log.md Challenge 43).
+without fixed labels.
 
 The option texts are logged with every decision, so a labelled row can be replayed through any Laya
 checkpoint (evaluation/label_decisions.py).
@@ -20,7 +20,7 @@ RECOVER_KEY = "RECOVER"
 REPLAN_KEY = "REPLAN"
 # Laya cuts each option to whatever fits its 192-token question budget: 35 tokens each with five options.
 # The texts below lead with the facts that tell neighbouring steps apart and stay under that cut; the longer
-# texts used before Challenge 59 lost their numeric conditions to it (tests/test_step_options.py checks this).
+# texts used earlier lost their numeric conditions to it (tests/test_laya_budget.py checks this).
 RECOVER_CRITERION = "Failure: the jaws closed on nothing, or the object was dropped, slipped out or knocked away."
 REPLAN_CRITERION = "The scene does not match the plan: wrong object in the jaws, or a needed object is missing."
 

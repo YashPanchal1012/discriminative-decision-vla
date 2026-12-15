@@ -10,7 +10,7 @@ The live loop in step mode: plan once with the VLM, then every cycle perceive ->
 
 VLM calls run in a background thread so the viewer keeps rendering at 20 Hz. Unattended runs (--episodes)
 freeze the physics while a call is pending, so the decision acts on the state the VLM saw and VLM latency
-cannot change the outcome (log.md Challenge 57).
+cannot change the outcome.
 
 Structured results go to <results_dir>/runs/<run>/ (evaluation/results_log.py). Camera snapshots and the
 terminal log go to <data_dir>/runs/<run>/.
@@ -101,7 +101,7 @@ class Session:
         self.locator = ObjectLocator(mode=args.perception, vlm=self.vlm)
         self.controller = SO101Controller(self.env, self.locator)
         # The idle loop holds the arm through the keyboard driver, which clips targets to its own limits.
-        # Narrower limits there made far reaches sag ~45 mm while the VLM was thinking (log.md Ch. 54).
+        # Narrower limits there made far reaches sag ~45 mm while the VLM was thinking.
         self.keyboard.joint_limits = list(self.controller.bounds)
         print(f"[Controller] Ready, grounding mode '{args.perception.upper()}'")
 
@@ -156,7 +156,7 @@ class Session:
             "mode": "step",
             "tags": [t.strip() for t in args.tags.split(",") if t.strip()],
             "notes": args.notes,
-            # results/ is committed: never store the private, short-lived tunnel URL
+            # run.json may be shared: never store the private, short-lived tunnel URL
             "command": redact_argv(sys.argv, ("--vlm_url",)),
             "args": {k: v for k, v in vars(args).items() if k != "vlm_url"},
             "env": "multi",
@@ -191,7 +191,7 @@ class Session:
 
     def sync_keyboard(self):
         # Hold the controller's last gripper command (0 = hold) instead of re-deriving open or closed from the
-        # servo angle; otherwise the idle loop reopens the pre-shaped jaw while the VLM thinks (log.md Ch. 53).
+        # servo angle; otherwise the idle loop reopens the pre-shaped jaw while the VLM thinks.
         self.keyboard.sync_qpos(self.arm_qpos(), gripper_cmd=self.controller.last_gripper_cmd)
 
     def sim_truth(self) -> Dict[str, Any]:

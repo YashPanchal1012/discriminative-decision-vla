@@ -11,15 +11,14 @@ output for step mode.
 
 One pass from the published model is not reliable at the laptop settings: two runs on similar rows reached 96% and
 89%. The second command above continues from the first with --base, which also adapts an existing checkpoint when
-the states it reads change (log.md Challenge 60).
+the states it reads change.
 
 Then run setup C with  --laya_checkpoint checkpoints/laya-moves  and score it with evaluation/score_laya.py.
 
 Laya is ModernBERT-large, 395M parameters. A full fine-tune keeps weights, gradients and optimizer state for all
 of them, about 6.3 GB before any activations, so on the 8 GB laptop GPU only micro_batch 1 fits, at about 7.9 GB.
 At micro_batch 4 the memory spilled into system RAM and the run stalled for hours. --freeze_encoder trains only
-the decision head and fits easily, but it was no better than guessing after 300 steps. log.md Challenge 59 has
-the runs.
+the decision head and fits easily, but it was no better than guessing after 300 steps.
 
 Option order is shuffled during training, so the model cannot learn an option's position instead of its meaning.
 """

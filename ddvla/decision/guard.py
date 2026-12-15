@@ -5,7 +5,7 @@ Step mode: who decides, and the telemetry check before anything runs.
                  RECOVER on a visible failure, otherwise follow the plan pointer.
   verify_step()  checks the chosen step against measured telemetry (gripper height, jaw angle and load,
                  planar error) and moves it back, forward or to RECOVER when its precondition does not
-                 hold. This stops stage skipping and perception loops (log.md Challenges 27, 37, 51).
+                 hold. This stops stage skipping and perception loops.
 """
 from typing import Any, Dict, Optional, Tuple
 

@@ -2,8 +2,8 @@
 SO-101 arm and gripper, registered with robosuite so `robots="SO101"` works with the stock robosuite package.
 
 The SO-101 is the open-source 5-DOF arm from TheRobotStudio and Hugging Face LeRobot, driven by Feetech
-STS3215 servos. Its MJCF files and meshes live in ddvla/sim/assets/so101/; the upstream URDF and raw MJCF
-they were built from are kept in assets/so101/reference/ for the real arm.
+STS3215 servos. Its MJCF files and meshes live in ddvla/sim/assets/so101/, built from the upstream URDF
+and MJCF of the SO-101.
 
 Importing this module is enough to register both models (ddvla.sim imports it).
 """

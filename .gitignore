@@ -18,10 +18,9 @@ venv/
 /checkpoints/
 /hf_cache/
 
-# Run outputs: snapshots and terminal logs stay local; results/ is committed except training rows,
-# which regenerate from results/runs/ or, for synthetic rows, from a seed
+# Run outputs: snapshots, terminal logs, run records, labelled rows and summaries stay local
 /data/
-/results/train/
+/results/
 *.log
 *.mp4
 
@@ -37,7 +36,11 @@ Thumbs.db
 *.env
 !.env.example
 
-# Course reports (kept outside git)
-CSCI_5551_Interim_Report_*.pdf
-Interim_Report_*.tex
+# Not needed to run the simulator: original SO-101 robot files for the real arm
+/ddvla/sim/assets/so101/reference/
+
+# Course material, kept local: final and interim reports, slides, demo videos, engineering log
+/report/
 /presentation/
+/demos/
+/notes/

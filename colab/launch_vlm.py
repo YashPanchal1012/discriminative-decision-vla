@@ -38,14 +38,14 @@ REMOTE_RUN_LOG = "/content/run_server.log"   # run_server.sh's output when it is
 REMOTE_ENV_FILE = "/content/vlm_env.sh"   # sourced by run_server.sh: VLM_MODEL_ID and HF_TOKEN
 REPO_ENV_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".env")
 
-DEFAULT_MODEL = "Qwen/Qwen3-VL-8B-Instruct"   # back from Qwen3.5-9B after its first Colab run (log.md Ch. 62)
+DEFAULT_MODEL = "Qwen/Qwen3-VL-8B-Instruct"   # grounds more accurately and answers faster than Qwen3.5-9B
 
 # Colab reclaims a runtime once its Jupyter kernel has been idle for roughly 15-40 minutes. The server
 # runs as a plain detached process, and neither ssh nor tunnel traffic counts as kernel activity.
 # Each heartbeat below is a short cell run through `colab exec`, which does count. They come from a loop in
 # the launcher's own terminal rather than from one long detached cell: on 2026-11-25 that detached
 # `colab exec` stopped after its first beat with nothing on screen, and the VM was reclaimed 22 minutes
-# later in the middle of a benchmark run (log.md Ch. 55).
+# later in the middle of a benchmark run.
 HEARTBEAT_CODE = """
 import subprocess, datetime
 alive = subprocess.run(["pgrep", "-f", "[v]lm_server.py"], capture_output=True).returncode == 0
@@ -64,7 +64,7 @@ if sys.platform == "win32":
 
 # The colab CLI draws its panels with box-drawing characters and the VM's logs hold tqdm bars. Have every child
 # write UTF-8 and read it back as UTF-8, replacing what does not decode. Decoding with the Windows default,
-# cp1252, crashed subprocess's reader thread on one such byte and hid why `colab new` had failed (log.md Ch. 62).
+# cp1252, crashed subprocess's reader thread on one such byte and hid why `colab new` had failed.
 os.environ["PYTHONIOENCODING"] = "utf-8"
 
 
@@ -97,7 +97,7 @@ def run_cmd(cmd, check=True, capture=True, timeout=30):
 
 
 # On 2026-12-06 Colab refused every `colab ssh` with HTTP 403 ("the runtime-proxy token may lack permission")
-# while `colab exec` kept working, and the launch stopped at step 3 (log.md Ch. 64). So ssh is tried once per run,
+# while `colab exec` kept working, and the launch stopped at step 3. So ssh is tried once per run,
 # and when it does not answer, remote commands run as short kernel cells instead.
 _ssh_ok = None
 

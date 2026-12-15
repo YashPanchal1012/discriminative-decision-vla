@@ -56,7 +56,7 @@ Example: for "Put the red cube to the left of the blue cube", "steps" is
 
 
 # Every decision cycle in step mode. The task instruction is deliberately left out: with "Lift the blue
-# cube" in context the VLM reported a held, lifted cube for a parked arm (log.md Challenge 54).
+# cube" in context the VLM reported a held, lifted cube for a parked arm.
 PERCEPTION_PROMPT = """You are the visual perception module of an SO-101 robotic arm doing tabletop manipulation.
 Your ONLY job is to describe the current scene accurately. Do NOT decide or suggest the robot's next action.
 
@@ -107,7 +107,7 @@ def perception_prompt(focus_object: str, reference_object: str = None) -> str:
 
 # Setup B, before every move in direction mode: the same record and the same nine options Laya reads in setup C
 # (decision/direction.py), plus both camera views. The VLM answers with the option name alone, the way a VLA
-# outputs an action without explaining it, so a move costs one short generation (log.md Challenge 64).
+# outputs an action without explaining it, so a move costs one short generation.
 MOVE_CHOICE_MAX_NEW_TOKENS = 16   # an option name is a few tokens; the slack keeps a stray word or two
 
 
@@ -131,7 +131,7 @@ Answer with one option name exactly as written in the list, and nothing else."""
 def grounding_query(target: str) -> str:
     """
     How to name an object for /ground, from its color key. Describe what the overhead camera sees: from
-    straight above the can shows its red top, and "soda can" alone matched the grey pen (log.md Ch. 48).
+    straight above the can shows its red top, and "soda can" alone matched the grey pen.
     """
     t = target.lower().strip()
     if t in ["red", "green", "blue"]:

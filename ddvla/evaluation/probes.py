@@ -35,7 +35,7 @@ class SimSnapshot:
 
     MjData is copied whole, derived fields included, rather than restoring only the integration state and
     calling mj_forward: after mj_step the derived fields (site_xpos, contacts) are one step stale, the
-    controller reads them, and refreshing them alone changed a later LOWER branch by 17.5 mm (log.md Ch. 53).
+    controller reads them, and refreshing them alone changed a later LOWER branch by 17.5 mm.
     """
 
     CONTROLLER_KEYS = ("last_site_xy", "last_gripper_cmd")
